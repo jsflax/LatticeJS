@@ -13,6 +13,7 @@ export interface QueryOptions {
     offset?: number;
     groupBy?: string;
     distinctBy?: string;
+    scopeKey?: string;
 }
 
 /**
@@ -52,6 +53,7 @@ export class Results<T> implements AsyncIterable<T> {
     private orderByClause: string | null;
     private groupByClause: string | null;
     private distinctByClause: string | null;
+    private scopeKey: string | null;
     private instanceFactory: (data: Record<string, unknown>) => T;
 
     constructor(
@@ -67,6 +69,7 @@ export class Results<T> implements AsyncIterable<T> {
         this.orderByClause = options?.orderBy ?? null;
         this.groupByClause = options?.groupBy ?? null;
         this.distinctByClause = options?.distinctBy ?? null;
+        this.scopeKey = options?.scopeKey ?? null;
         this.instanceFactory = instanceFactory;
     }
 
@@ -76,19 +79,59 @@ export class Results<T> implements AsyncIterable<T> {
             orderBy: overrides.orderBy !== undefined ? overrides.orderBy : this.orderByClause ?? undefined,
             groupBy: overrides.groupBy !== undefined ? overrides.groupBy : this.groupByClause ?? undefined,
             distinctBy: overrides.distinctBy !== undefined ? overrides.distinctBy : this.distinctByClause ?? undefined,
+            scopeKey: overrides.scopeKey !== undefined ? overrides.scopeKey : this.scopeKey ?? undefined,
         });
+    }
+
+    private effectiveWhereForUnscopedFallback(): string | null {
+        if (!this.scopeKey) return this.whereClause;
+        const escaped = this.scopeKey.replace(/'/g, "''");
+        const base = `scopeKey = '${escaped}'`;
+        return this.whereClause ? `${base} AND (${this.whereClause})` : base;
+    }
+
+    private fetchRows(limit: number | null, offset: number | null): Record<string, any>[] {
+        if (this.scopeKey && typeof this.db.objectsInScope === 'function') {
+            return this.db.objectsInScope(
+                this.tableName,
+                this.scopeKey,
+                this.whereClause,
+                this.orderByClause,
+                limit,
+                offset,
+                this.groupByClause,
+                this.distinctByClause
+            );
+        }
+        return this.db.objects(
+            this.tableName,
+            this.effectiveWhereForUnscopedFallback(),
+            this.orderByClause,
+            limit,
+            offset,
+            this.groupByClause,
+            this.distinctByClause
+        );
     }
 
     /**
      * Get the count of matching objects (live query).
      */
     async count(): Promise<number> {
-        const count = this.db.count(
-            this.tableName,
-            this.whereClause,
-            this.groupByClause,
-            this.distinctByClause
-        );
+        const count = this.scopeKey && typeof this.db.countInScope === 'function'
+            ? this.db.countInScope(
+                this.tableName,
+                this.scopeKey,
+                this.whereClause,
+                this.groupByClause,
+                this.distinctByClause
+            )
+            : this.db.count(
+                this.tableName,
+                this.effectiveWhereForUnscopedFallback(),
+                this.groupByClause,
+                this.distinctByClause
+            );
         return typeof count === 'bigint' ? Number(count) : count;
     }
 
@@ -103,15 +146,7 @@ export class Results<T> implements AsyncIterable<T> {
      * Get object at index (live query).
      */
     async at(index: number): Promise<T | undefined> {
-        const data = this.db.objects(
-            this.tableName,
-            this.whereClause,
-            this.orderByClause,
-            1,      // limit
-            index,  // offset
-            this.groupByClause,
-            this.distinctByClause
-        );
+        const data = this.fetchRows(1, index);
         if (data.length === 0) return undefined;
         return this.instanceFactory(data[0]);
     }
@@ -127,15 +162,7 @@ export class Results<T> implements AsyncIterable<T> {
      * Get all objects as an array (snapshot - not live).
      */
     async snapshot(): Promise<T[]> {
-        const data = this.db.objects(
-            this.tableName,
-            this.whereClause,
-            this.orderByClause,
-            null,
-            null,
-            this.groupByClause,
-            this.distinctByClause
-        );
+        const data = this.fetchRows(null, null);
         return data.map((d: Record<string, any>) => this.instanceFactory(d));
     }
 
@@ -197,6 +224,7 @@ export class Results<T> implements AsyncIterable<T> {
             orderBy: this.orderByClause ?? undefined,
             groupBy: this.groupByClause ?? undefined,
             distinctBy: this.distinctByClause ?? undefined,
+            scopeKey: this.scopeKey ?? undefined,
             limit: n,
         });
     }
@@ -206,12 +234,20 @@ export class Results<T> implements AsyncIterable<T> {
      * Requires the column to be marked with fullText().
      */
     async matching(column: string, searchText: string, maxResults?: number): Promise<T[]> {
-        const data = this.db.ftsQuery(
-            this.tableName,
-            column,
-            searchText,
-            maxResults ?? 100
-        );
+        const data = this.scopeKey && typeof this.db.ftsQueryInScope === 'function'
+            ? this.db.ftsQueryInScope(
+                this.tableName,
+                column,
+                searchText,
+                maxResults ?? 100,
+                this.scopeKey
+            )
+            : this.db.ftsQuery(
+                this.tableName,
+                column,
+                searchText,
+                maxResults ?? 100
+            );
         return data.map((d: Record<string, any>) => this.instanceFactory(d));
     }
 
@@ -233,14 +269,24 @@ export class Results<T> implements AsyncIterable<T> {
         const metricMap = { l2: 0, cosine: 1, l1: 2 };
         const metric = metricMap[options?.distance ?? 'l2'];
 
-        const results = this.db.nearestNeighbors(
-            this.tableName,
-            column,
-            queryVector,
-            k,
-            metric,
-            this.whereClause
-        );
+        const results = this.scopeKey && typeof this.db.nearestNeighborsInScope === 'function'
+            ? this.db.nearestNeighborsInScope(
+                this.tableName,
+                column,
+                queryVector,
+                k,
+                metric,
+                this.whereClause,
+                this.scopeKey
+            )
+            : this.db.nearestNeighbors(
+                this.tableName,
+                column,
+                queryVector,
+                k,
+                metric,
+                this.effectiveWhereForUnscopedFallback()
+            );
 
         // Results contain globalId + distance, need to look up actual objects
         const items: { item: T; distance: number }[] = [];
@@ -261,15 +307,7 @@ export class Results<T> implements AsyncIterable<T> {
         let offset = 0;
 
         while (true) {
-            const batch = this.db.objects(
-                this.tableName,
-                this.whereClause,
-                this.orderByClause,
-                batchSize,
-                offset,
-                this.groupByClause,
-                this.distinctByClause
-            );
+            const batch = this.fetchRows(batchSize, offset);
 
             if (batch.length === 0) break;
 

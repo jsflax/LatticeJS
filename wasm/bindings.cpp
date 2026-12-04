@@ -176,30 +176,43 @@ public:
         state_ = transport_state::connecting;
         connection_alive_ = std::make_shared<bool>(true);
 
-        // Browser WebSocket doesn't support custom headers
-        // Pass Authorization token as query parameter instead
+        // Browser WebSocket doesn't support custom headers, EXCEPT
+        // `Sec-WebSocket-Protocol` which is passed as the 2nd constructor arg.
+        // For Sync v1 (no lattice.sync.v2 subprotocol), pass Authorization token
+        // as `?token=...`. For Sync v2, credentials travel inside the binary
+        // `HELLO` frame (never leaked into the WebSocket URL query string).
         std::string final_url = url;
-        auto auth_it = headers.find("Authorization");
-        if (auth_it != headers.end()) {
-            std::string token = auth_it->second;
-            // Strip "Bearer " prefix if present
-            if (token.rfind("Bearer ", 0) == 0) {
-                token = token.substr(7);
-            }
-            // URL-encode the token via JS encodeURIComponent
-            val encodeURI = val::global("encodeURIComponent");
-            std::string encoded = encodeURI(val(token)).as<std::string>();
-            // Append as query param
-            if (final_url.find('?') != std::string::npos) {
-                final_url += "&token=" + encoded;
-            } else {
-                final_url += "?token=" + encoded;
+        auto proto_it = headers.find("Sec-WebSocket-Protocol");
+        const std::string subprotocol = (proto_it != headers.end()) ? proto_it->second : "";
+        const bool is_sync_v2 = (subprotocol == "lattice.sync.v2");
+
+        if (!is_sync_v2) {
+            auto auth_it = headers.find("Authorization");
+            if (auth_it != headers.end()) {
+                std::string token = auth_it->second;
+                // Strip "Bearer " prefix if present
+                if (token.rfind("Bearer ", 0) == 0) {
+                    token = token.substr(7);
+                }
+                // URL-encode the token via JS encodeURIComponent
+                val encodeURI = val::global("encodeURIComponent");
+                std::string encoded = encodeURI(val(token)).as<std::string>();
+                // Append as query param
+                if (final_url.find('?') != std::string::npos) {
+                    final_url += "&token=" + encoded;
+                } else {
+                    final_url += "?token=" + encoded;
+                }
             }
         }
 
-        // Create WebSocket
+        // Create WebSocket (negotiating subprotocol when requested)
         val WebSocket = val::global("WebSocket");
-        ws_ = WebSocket.new_(final_url);
+        if (!subprotocol.empty()) {
+            ws_ = WebSocket.new_(final_url, val(subprotocol));
+        } else {
+            ws_ = WebSocket.new_(final_url);
+        }
         scheduler_->set_socket(ws_);
 
         // Set binary type to arraybuffer
@@ -259,10 +272,12 @@ public:
         val Uint8Array = val::global("Uint8Array");
         val buffer = Uint8Array.new_(val(message.data.size()));
 
-        // Bulk copy via HEAPU8 subarray — avoids per-byte JS↔C++ interop
-        val heapu8 = val::module_property("HEAPU8");
-        auto ptr = reinterpret_cast<uintptr_t>(message.data.data());
-        buffer.call<void>("set", heapu8.call<val>("subarray", val(ptr), val(ptr + message.data.size())));
+        if (!message.data.empty()) {
+            // Bulk copy via HEAPU8 subarray — avoids per-byte JS↔C++ interop
+            val heapu8 = val::module_property("HEAPU8");
+            auto ptr = reinterpret_cast<uintptr_t>(message.data.data());
+            buffer.call<void>("set", heapu8.call<val>("subarray", val(ptr), val(ptr + message.data.size())));
+        }
 
         ws_.call<void>("send", buffer);
     }
@@ -287,29 +302,34 @@ public:
 
         transport_message msg;
 
-        if (data.instanceof(val::global("ArrayBuffer"))) {
+        const bool is_array_buffer = data.instanceof(val::global("ArrayBuffer"));
+        const bool is_view = !is_array_buffer && val::global("ArrayBuffer").call<bool>("isView", data);
+        if (is_array_buffer || is_view) {
             // Binary message — bulk copy via HEAPU8 for performance
             val Uint8Array = val::global("Uint8Array");
-            val arr = Uint8Array.new_(data);
+            val arr = is_array_buffer
+                ? Uint8Array.new_(data)
+                : Uint8Array.new_(data["buffer"], data["byteOffset"], data["byteLength"]);
             size_t len = arr["length"].as<size_t>();
 
             msg.msg_type = transport_message::type::binary;
             msg.data.resize(len);
 
-            // Use HEAPU8 + malloc for bulk copy instead of per-byte interop
-            auto* dest = msg.data.data();
-            val malloc_fn = val::module_property("_malloc");
-            val free_fn = val::module_property("_free");
-            uintptr_t tmp = malloc_fn(val((unsigned)len)).as<uintptr_t>();
-            // Re-read HEAPU8 after malloc — malloc may grow WASM memory,
-            // which detaches any prior typed array views of the heap
-            val heapu8 = val::module_property("HEAPU8");
-            // Copy JS ArrayBuffer into WASM heap
-            heapu8.call<val>("subarray", val(tmp), val(tmp + len)).call<void>("set", arr);
-            // Copy from WASM heap to our vector
-            std::memcpy(dest, reinterpret_cast<void*>(tmp), len);
-            free_fn(val(tmp));
-
+            if (len > 0) {
+                // Use HEAPU8 + malloc for bulk copy instead of per-byte interop
+                auto* dest = msg.data.data();
+                val malloc_fn = val::module_property("_malloc");
+                val free_fn = val::module_property("_free");
+                uintptr_t tmp = malloc_fn(val((unsigned)len)).as<uintptr_t>();
+                // Re-read HEAPU8 after malloc — malloc may grow WASM memory,
+                // which detaches any prior typed array views of the heap
+                val heapu8 = val::module_property("HEAPU8");
+                // Copy JS ArrayBuffer into WASM heap
+                heapu8.call<val>("subarray", val(tmp), val(tmp + len)).call<void>("set", arr);
+                // Copy from WASM heap to our vector
+                std::memcpy(dest, reinterpret_cast<void*>(tmp), len);
+                free_fn(val(tmp));
+            }
         } else {
             // Text message
             std::string text = data.as<std::string>();
@@ -1089,6 +1109,7 @@ class JsLattice {
                 return "pending";
             }
             if (owner) owner->shutdown();
+            native->disable_sync_v2();
             native->disconnect_sync();
             native->close();
             if (holder != native_holders_.end()) native_holders_.erase(holder);
@@ -1114,6 +1135,71 @@ public:
     // Constructor without sync
     JsLattice(const std::string& path, const val& schemas)
         : JsLattice(path, schemas, "", "") {}
+
+    // Private tag constructor used by openV2()
+    struct v2_open_tag {};
+    JsLattice(v2_open_tag, const std::string& path, const val& schemas, const val& options) {
+        try {
+            configuration config(path, std::make_shared<emscripten_scheduler>());
+            // LatticeJS 2.0 defaults to local_history_mode::none in single-context Wasm.
+            config.local_history = local_history_config::none();
+
+            if (!options.isNull() && !options.isUndefined()) {
+                val lh = options["localHistory"];
+                if (!lh.isNull() && !lh.isUndefined()) {
+                    if (lh.isString()) {
+                        std::string mode_str = lh.as<std::string>();
+                        int64_t max_rows = local_history_config::kDefaultRingMaxRows;
+                        val mr = options["localHistoryMaxRows"];
+                        if (!mr.isNull() && !mr.isUndefined()) {
+                            max_rows = static_cast<int64_t>(mr.as<double>());
+                        }
+                        if (mode_str == "none") {
+                            config.local_history = local_history_config::none();
+                        } else if (mode_str == "boundedHeaderRing" || mode_str == "bounded_header_ring") {
+                            config.local_history = local_history_config::bounded_header_ring(
+                                max_rows > 0 ? max_rows : local_history_config::kDefaultRingMaxRows);
+                        } else if (mode_str == "fullAuditLog" || mode_str == "full_audit_log") {
+                            config.local_history = local_history_config::full_audit_log();
+                        } else {
+                            throw std::invalid_argument("Invalid localHistory mode: " + mode_str);
+                        }
+                    } else if (lh.isNumber()) {
+                        int32_t m = lh.as<int32_t>();
+                        int64_t max_rows = local_history_config::kDefaultRingMaxRows;
+                        val mr = options["localHistoryMaxRows"];
+                        if (!mr.isNull() && !mr.isUndefined()) {
+                            max_rows = static_cast<int64_t>(mr.as<double>());
+                        }
+                        if (m == static_cast<int32_t>(local_history_mode::none)) {
+                            config.local_history = local_history_config::none();
+                        } else if (m == static_cast<int32_t>(local_history_mode::bounded_header_ring)) {
+                            config.local_history = local_history_config::bounded_header_ring(
+                                max_rows > 0 ? max_rows : local_history_config::kDefaultRingMaxRows);
+                        } else {
+                            config.local_history = local_history_config::full_audit_log();
+                        }
+                    }
+                }
+                val sv = options["schemaVersion"];
+                if (!sv.isNull() && !sv.isUndefined()) {
+                    config.target_schema_version = sv.as<int32_t>();
+                }
+            }
+
+            auto schema_vec = js_to_schema_vector(schemas);
+            ref_ = swift_lattice_ref::create(config, schema_vec);
+            own_reference();
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("Failed to open v2 database: ") + e.what());
+        } catch (...) {
+            throw_js_error("Failed to open v2 database: unknown error");
+        }
+    }
+
+    static std::unique_ptr<JsLattice> openV2(const std::string& path, const val& schemas, const val& options) {
+        return std::make_unique<JsLattice>(v2_open_tag{}, path, schemas, options);
+    }
 
     // Arity-3: READ-ONLY AUDIT OPEN (readOnlyAudit must be true; `schemas` is
     // ignored — the schema is reconstructed from the file). Built for the
@@ -1417,6 +1503,16 @@ public:
         }
     }
 
+    void rollbackWrite() {
+        try {
+            ref_->get()->rollback();
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("rollbackWrite failed: ") + e.what());
+        } catch (...) {
+            throw_js_error("rollbackWrite failed: unknown error");
+        }
+    }
+
     // Path getter
     std::string path() const {
         return ref_->get()->path();
@@ -1643,9 +1739,18 @@ public:
         const auto holder = native_holders_.find(ref_->get());
         if (holder != native_holders_.end() && holder->second > 1) return "shared";
         if (owner) owner->shutdown();
+        ref_->get()->disable_sync_v2();
         ref_->get()->disconnect_sync();
         lattice::detail::LatticeCache::instance().evict(ref_->get());
         return "exclusive";
+    }
+
+    double getPendingSyncV2OutboxCount() const {
+        if (!ref_) throw_js_error("Lattice has been released");
+        auto& db = ref_->get()->db();
+        if (!db.table_exists("_lattice_sync_outbox_v2")) return 0.0;
+        const auto rows = db.query("SELECT COUNT(*) AS n FROM _lattice_sync_outbox_v2", {});
+        return static_cast<double>(std::get<int64_t>(rows.at(0).at("n")));
     }
 
     double getPendingSyncUploadCount() const {
@@ -2264,6 +2369,661 @@ public:
         return 0;
     }
 
+    // ========================================================================
+    // ScopedLattice & Binary Sync v2 (LatticeCore 4.0.0 / LatticeJS 2.0)
+    // ========================================================================
+
+    int64_t addInScope(const std::string& table_name, const val& js_obj, const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto* schema = ref_->get()->get_properties_for_table(table_name);
+            if (!schema) {
+                throw_js_error("Unknown table: " + table_name);
+                return -1;
+            }
+            swift_dynamic_object unmanaged_obj(table_name, *schema);
+            auto* obj_ref = new dynamic_object_ref(unmanaged_obj);
+            retainDynamicObjectRef(obj_ref);
+            js_to_dynamic_object(obj_ref, js_obj, schema, ref_->get());
+            ref_->get()->add_in_scope(*obj_ref->get(), scope_key);
+            int64_t id = obj_ref->get_int("id");
+            releaseDynamicObjectRef(obj_ref);
+            return id;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("addInScope failed: ") + e.what());
+        } catch (...) {
+            throw_js_error("addInScope failed: unknown error");
+        }
+        return -1;
+    }
+
+    JsDynamicObject addObjectInScope(const std::string& table_name, JsDynamicObject& obj, const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            if (!obj.isValid()) {
+                throw_js_error("Cannot add invalid object");
+                return JsDynamicObject();
+            }
+            ref_->get()->add_in_scope(*obj.raw()->get(), scope_key);
+            return obj;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("addObjectInScope failed: ") + e.what());
+        } catch (...) {
+            throw_js_error("addObjectInScope failed: unknown error");
+        }
+        return JsDynamicObject();
+    }
+
+    val addBulkInScope(const std::string& table_name, const val& js_array, const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto length = js_array["length"].as<size_t>();
+            auto* schema = ref_->get()->get_properties_for_table(table_name);
+            if (!schema) {
+                throw_js_error("Unknown table: " + table_name);
+                return val::array();
+            }
+            ref_->get()->begin_transaction();
+            val result = val::array();
+            for (size_t i = 0; i < length; i++) {
+                val js_obj = js_array[i];
+                swift_dynamic_object unmanaged_obj(table_name, *schema);
+                auto* obj_ref = new dynamic_object_ref(unmanaged_obj);
+                retainDynamicObjectRef(obj_ref);
+                js_to_dynamic_object(obj_ref, js_obj, schema, ref_->get());
+                ref_->get()->add_in_scope(*obj_ref->get(), scope_key);
+                val entry = val::object();
+                entry.set("id", val(static_cast<double>(obj_ref->get_int("id"))));
+                entry.set("globalId", val(obj_ref->get_string("globalId")));
+                result.call<void>("push", entry);
+                releaseDynamicObjectRef(obj_ref);
+            }
+            ref_->get()->commit();
+            return result;
+        } catch (const std::exception& e) {
+            ref_->get()->rollback();
+            throw_js_error(std::string("addBulkInScope failed: ") + e.what());
+        }
+        return val::array();
+    }
+
+    val objectsInScope(const std::string& table_name,
+                       const std::string& scope_key,
+                       const val& where_clause,
+                       const val& order_by,
+                       const val& limit,
+                       const val& offset,
+                       const val& group_by,
+                       const val& distinct_by) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            std::string scoped_where = "scopeKey = ?";
+            if (!where_clause.isNull() && !where_clause.isUndefined()) {
+                std::string user_where = where_clause.as<std::string>();
+                if (!user_where.empty()) {
+                    scoped_where += " AND (" + user_where + ")";
+                }
+            }
+            OptionalString order = order_by.isNull() || order_by.isUndefined()
+                ? std::nullopt : std::optional<std::string>(order_by.as<std::string>());
+            OptionalInt64 lim = limit.isNull() || limit.isUndefined()
+                ? std::nullopt : std::optional<int64_t>(limit.as<int64_t>());
+            OptionalInt64 off = offset.isNull() || offset.isUndefined()
+                ? std::nullopt : std::optional<int64_t>(offset.as<int64_t>());
+            OptionalString group = group_by.isNull() || group_by.isUndefined()
+                ? std::nullopt : std::optional<std::string>(group_by.as<std::string>());
+            OptionalString distinct_ = distinct_by.isNull() || distinct_by.isUndefined()
+                ? std::nullopt : std::optional<std::string>(distinct_by.as<std::string>());
+
+            ColumnValueVector params;
+            params.push_back(scope_key);
+            auto results = ref_->get()->objects(table_name, scoped_where, order, lim, off, group, distinct_, params);
+            auto* schema = ref_->get()->get_properties_for_table(table_name);
+
+            val arr = val::array();
+            for (size_t i = 0; i < results.size(); i++) {
+                auto* obj_ref = new dynamic_object_ref(results[i]);
+                val js_obj = dynamic_object_to_js(obj_ref, schema);
+                js_obj.set("id", results[i].id());
+                js_obj.set("globalId", results[i].global_id());
+                arr.call<void>("push", js_obj);
+                delete obj_ref;
+            }
+            return arr;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("objectsInScope failed: ") + e.what());
+        } catch (...) {
+            throw_js_error("objectsInScope failed: unknown error");
+        }
+        return val::array();
+    }
+
+    size_t countInScope(const std::string& table_name,
+                        const std::string& scope_key,
+                        const val& where_clause,
+                        const val& group_by,
+                        const val& distinct_by) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            std::string scoped_where = "scopeKey = ?";
+            if (!where_clause.isNull() && !where_clause.isUndefined()) {
+                std::string user_where = where_clause.as<std::string>();
+                if (!user_where.empty()) {
+                    scoped_where += " AND (" + user_where + ")";
+                }
+            }
+            OptionalString group = group_by.isNull() || group_by.isUndefined()
+                ? std::nullopt : std::optional<std::string>(group_by.as<std::string>());
+            OptionalString distinct_ = distinct_by.isNull() || distinct_by.isUndefined()
+                ? std::nullopt : std::optional<std::string>(distinct_by.as<std::string>());
+            ColumnValueVector params;
+            params.push_back(scope_key);
+            return ref_->get()->count(table_name, scoped_where, group, distinct_, params);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("countInScope failed: ") + e.what());
+        } catch (...) {
+            throw_js_error("countInScope failed: unknown error");
+        }
+        return 0;
+    }
+
+    val ftsQueryInScope(const std::string& table_name,
+                        const std::string& column_name,
+                        const std::string& search_text,
+                        int limit,
+                        const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            std::string fts_table = "_" + table_name + "_" + column_name + "_fts";
+            std::string where = "scopeKey = ? AND id IN (SELECT rowid FROM " + fts_table +
+                " WHERE " + fts_table + " MATCH ? ORDER BY rank LIMIT ?)";
+            ColumnValueVector params;
+            params.push_back(scope_key);
+            params.push_back(search_text);
+            params.push_back(static_cast<int64_t>(limit));
+            auto results = ref_->get()->objects(
+                table_name, where, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, params);
+            auto* schema = ref_->get()->get_properties_for_table(table_name);
+
+            val arr = val::array();
+            for (size_t i = 0; i < results.size(); i++) {
+                auto* obj_ref = new dynamic_object_ref(results[i]);
+                val js_obj = dynamic_object_to_js(obj_ref, schema);
+                js_obj.set("id", results[i].id());
+                js_obj.set("globalId", results[i].global_id());
+                arr.call<void>("push", js_obj);
+                delete obj_ref;
+            }
+            return arr;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("ftsQueryInScope failed: ") + e.what());
+        }
+        return val::array();
+    }
+
+    val nearestNeighborsInScope(const std::string& table_name,
+                                const std::string& column_name,
+                                const val& query_vector_js,
+                                int k,
+                                int metric_int,
+                                const val& where_clause,
+                                const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            size_t vec_length = query_vector_js["length"].as<size_t>();
+            std::vector<float> float_vec(vec_length);
+            for (size_t i = 0; i < vec_length; i++) {
+                float_vec[i] = query_vector_js[i].as<float>();
+            }
+            std::vector<uint8_t> query_bytes(
+                reinterpret_cast<uint8_t*>(float_vec.data()),
+                reinterpret_cast<uint8_t*>(float_vec.data()) + float_vec.size() * sizeof(float));
+            OptionalString where = where_clause.isNull() || where_clause.isUndefined()
+                ? std::nullopt : std::optional<std::string>(where_clause.as<std::string>());
+            auto dm = static_cast<lattice_db::distance_metric>(metric_int);
+            auto results = ref_->get()->scoped(scope_key).knn_query(
+                table_name, column_name, query_bytes, k, dm, where);
+
+            val arr = val::array();
+            for (const auto& r : results) {
+                val entry = val::object();
+                entry.set("globalId", val(r.global_id));
+                entry.set("distance", val(r.distance));
+                arr.call<void>("push", entry);
+            }
+            return arr;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("nearestNeighborsInScope failed: ") + e.what());
+        }
+        return val::array();
+    }
+
+    uint64_t observeTableInScope(const std::string& scope_key, const std::string& table_name, val callback) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto ctx = std::make_shared<observer_callback>(std::move(callback));
+            auto* holder = new std::shared_ptr<observer_callback>(ctx);
+            auto token = ref_->get()->add_scoped_table_observer(
+                scope_key,
+                table_name,
+                holder,
+                [](void* raw_ctx,
+                   const char* const* operations,
+                   const int64_t* row_ids,
+                   const char* const* global_row_ids,
+                   size_t count) {
+                    auto* shared_ctx = static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                    if (!shared_ctx || !(*shared_ctx) || !(*shared_ctx)->active) return;
+                    auto cb_ref = *shared_ctx;
+                    for (size_t i = 0; i < count; ++i) {
+                        if (!cb_ref->active) break;
+                        val entry = val::object();
+                        entry.set("operation", val(operations[i] ? std::string(operations[i]) : std::string()));
+                        entry.set("rowId", val(static_cast<double>(row_ids[i])));
+                        entry.set("globalRowId", val(global_row_ids[i] ? std::string(global_row_ids[i]) : std::string()));
+                        auto fn = cb_ref->callback;
+                        fn(entry);
+                    }
+                },
+                [](void* raw_ctx) {
+                    delete static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                });
+            scoped_table_observers_.emplace(token, ctx);
+            return token;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("observeTableInScope failed: ") + e.what());
+        }
+        return 0;
+    }
+
+    void removeScopedTableObserver(uint64_t token) {
+        auto it = scoped_table_observers_.find(token);
+        if (it == scoped_table_observers_.end()) return;
+        it->second->retire();
+        if (ref_) {
+            try { ref_->get()->remove_scoped_table_observer(token); } catch (...) {}
+        }
+        scoped_table_observers_.erase(it);
+    }
+
+    val evictScope(const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto res = ref_->get()->evict_scope(scope_key);
+            val out = val::object();
+            out.set("modelRowsDeleted", val(static_cast<double>(res.model_rows_deleted)));
+            out.set("linkRowsDeleted", val(static_cast<double>(res.link_rows_deleted)));
+            out.set("unionRowsDeleted", val(static_cast<double>(res.union_rows_deleted)));
+            out.set("geoListRowsDeleted", val(static_cast<double>(res.geo_list_rows_deleted)));
+            out.set("vecRowsDeleted", val(static_cast<double>(res.vec_rows_deleted)));
+            out.set("hlcRowsDeleted", val(static_cast<double>(res.hlc_rows_deleted)));
+            return out;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("evictScope failed: ") + e.what());
+        }
+        return val::object();
+    }
+
+    void touchScope(const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            ref_->get()->touch_scope(scope_key);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("touchScope failed: ") + e.what());
+        }
+    }
+
+    bool enableSyncV2(const val& options) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            init_emscripten_network();
+            swift_sync_v2_config cfg;
+            if (!options["websocketUrl"].isUndefined() && !options["websocketUrl"].isNull()) {
+                cfg.wss_endpoint = options["websocketUrl"].as<std::string>();
+            } else if (!options["wssEndpoint"].isUndefined() && !options["wssEndpoint"].isNull()) {
+                cfg.wss_endpoint = options["wssEndpoint"].as<std::string>();
+            }
+            if (!options["authMode"].isUndefined() && !options["authMode"].isNull()) {
+                if (options["authMode"].isString()) {
+                    std::string m = options["authMode"].as<std::string>();
+                    cfg.auth_mode = (m == "transportManaged" || m == "transport_managed") ? 1 : 0;
+                } else {
+                    cfg.auth_mode = options["authMode"].as<int32_t>();
+                }
+            }
+            if (!options["authToken"].isUndefined() && !options["authToken"].isNull()) {
+                cfg.auth_token = options["authToken"].as<std::string>();
+            }
+            if (!options["clientId"].isUndefined() && !options["clientId"].isNull()) {
+                cfg.client_id = options["clientId"].as<std::string>();
+            }
+            if (!options["actorHash"].isUndefined() && !options["actorHash"].isNull()) {
+                cfg.actor_hash = options["actorHash"].as<uint32_t>();
+            }
+            if (!options["schemaDigest"].isUndefined() && !options["schemaDigest"].isNull()) {
+                val arr = options["schemaDigest"];
+                size_t len = arr["length"].as<size_t>();
+                cfg.schema_digest.resize(len);
+                for (size_t i = 0; i < len; ++i) {
+                    cfg.schema_digest[i] = static_cast<uint8_t>(arr[i].as<unsigned>());
+                }
+            }
+            if (!options["maxFrameBytes"].isUndefined() && !options["maxFrameBytes"].isNull()) {
+                cfg.max_frame_bytes = options["maxFrameBytes"].as<uint32_t>();
+            }
+            if (!options["enableZstd"].isUndefined() && !options["enableZstd"].isNull()) {
+                cfg.enable_zstd = options["enableZstd"].as<bool>();
+            }
+            if (!options["enableIntern"].isUndefined() && !options["enableIntern"].isNull()) {
+                cfg.enable_intern = options["enableIntern"].as<bool>();
+            }
+            if (!options["autoReconnect"].isUndefined() && !options["autoReconnect"].isNull()) {
+                cfg.auto_reconnect = options["autoReconnect"].as<bool>();
+            }
+            return ref_->get()->enable_sync_v2(cfg);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("enableSyncV2 failed: ") + e.what());
+        }
+        return false;
+    }
+
+    void disableSyncV2() {
+        if (!ref_) return;
+        try {
+            ref_->get()->disable_sync_v2();
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("disableSyncV2 failed: ") + e.what());
+        }
+    }
+
+    std::string syncV2State() const {
+        if (!ref_) return "closed";
+        switch (ref_->get()->sync_v2_state()) {
+            case 0: return "disconnected";
+            case 1: return "connecting";
+            case 2: return "awaiting_hello_ack";
+            case 3: return "ready";
+            case 4: return "closing";
+            case 5: return "closed";
+            default: return "disconnected";
+        }
+    }
+
+    bool isSyncV2Connected() const {
+        return ref_ ? ref_->get()->is_sync_v2_connected() : false;
+    }
+
+    bool syncV2Subscribe(const val& scopes_js) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            std::vector<std::string> scopes;
+            size_t len = scopes_js["length"].as<size_t>();
+            scopes.reserve(len);
+            for (size_t i = 0; i < len; ++i) {
+                scopes.push_back(scopes_js[i].as<std::string>());
+            }
+            return ref_->get()->sync_v2_subscribe(scopes);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2Subscribe failed: ") + e.what());
+        }
+        return false;
+    }
+
+    bool syncV2Unsubscribe(const val& scopes_js) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            std::vector<std::string> scopes;
+            size_t len = scopes_js["length"].as<size_t>();
+            scopes.reserve(len);
+            for (size_t i = 0; i < len; ++i) {
+                scopes.push_back(scopes_js[i].as<std::string>());
+            }
+            return ref_->get()->sync_v2_unsubscribe(scopes);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2Unsubscribe failed: ") + e.what());
+        }
+        return false;
+    }
+
+    bool syncV2RefreshAuth(int32_t auth_mode, const std::string& auth_token) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            return ref_->get()->sync_v2_refresh_auth(auth_mode, auth_token);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2RefreshAuth failed: ") + e.what());
+        }
+        return false;
+    }
+
+    bool syncV2SendEphemeral(const std::string& scope_key,
+                             const std::string& stream_id_uuid,
+                             double seq_num,
+                             const val& payload_js) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            ByteVector bytes;
+            if (!payload_js.isNull() && !payload_js.isUndefined()) {
+                if (payload_js.isString()) {
+                    std::string s = payload_js.as<std::string>();
+                    bytes.assign(s.begin(), s.end());
+                } else {
+                    val Uint8Array = val::global("Uint8Array");
+                    val arr = payload_js.instanceof(val::global("ArrayBuffer"))
+                        ? Uint8Array.new_(payload_js)
+                        : (val::global("ArrayBuffer").call<bool>("isView", payload_js)
+                            ? Uint8Array.new_(payload_js["buffer"], payload_js["byteOffset"], payload_js["byteLength"])
+                            : payload_js);
+                    size_t len = arr["length"].as<size_t>();
+                    bytes.resize(len);
+                    if (len > 0) {
+                        val heapu8 = val::module_property("HEAPU8");
+                        auto ptr = reinterpret_cast<uintptr_t>(bytes.data());
+                        heapu8.call<void>("set", arr, val(ptr));
+                    }
+                }
+            }
+            return ref_->get()->sync_v2_send_ephemeral(
+                scope_key, stream_id_uuid, static_cast<uint64_t>(seq_num), bytes);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2SendEphemeral failed: ") + e.what());
+        }
+        return false;
+    }
+
+    uint64_t syncV2ObserveEphemeral(val callback) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto ctx = std::make_shared<observer_callback>(std::move(callback));
+            auto* holder = new std::shared_ptr<observer_callback>(ctx);
+            auto token = ref_->get()->sync_v2_add_ephemeral_observer(
+                holder,
+                [](void* raw_ctx,
+                   const char* scope_key,
+                   const char* stream_id,
+                   uint64_t seq,
+                   const uint8_t* payload,
+                   size_t len) {
+                    auto* shared_ctx = static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                    if (!shared_ctx || !(*shared_ctx) || !(*shared_ctx)->active) return;
+                    auto cb_ref = *shared_ctx;
+                    val delta = val::object();
+                    delta.set("scopeKey", val(scope_key ? std::string(scope_key) : std::string()));
+                    delta.set("streamId", val(stream_id ? std::string(stream_id) : std::string()));
+                    delta.set("seq", val(static_cast<double>(seq)));
+                    val bytes = val::global("Uint8Array").new_(len);
+                    if (len > 0 && payload != nullptr) {
+                        val heapu8 = val::module_property("HEAPU8");
+                        auto ptr = reinterpret_cast<uintptr_t>(payload);
+                        bytes.call<void>("set", heapu8.call<val>("subarray", val(ptr), val(ptr + len)));
+                    }
+                    delta.set("payload", bytes);
+                    auto fn = cb_ref->callback;
+                    fn(delta);
+                },
+                [](void* raw_ctx) {
+                    delete static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                });
+            ephemeral_observers_.emplace(token, ctx);
+            return token;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2ObserveEphemeral failed: ") + e.what());
+        }
+        return 0;
+    }
+
+    void syncV2RemoveEphemeralObserver(uint64_t token) {
+        auto it = ephemeral_observers_.find(token);
+        if (it == ephemeral_observers_.end()) return;
+        it->second->retire();
+        if (ref_) {
+            try { ref_->get()->sync_v2_remove_ephemeral_observer(token); } catch (...) {}
+        }
+        ephemeral_observers_.erase(it);
+    }
+
+    static val scope_status_to_js(const swift_scope_status& st) {
+        val obj = val::object();
+        obj.set("scopeKey", val(st.scope_key));
+        obj.set("watermarkSeq", val(static_cast<double>(st.watermark_seq)));
+        std::string state_name = "unsubscribed";
+        switch (st.state) {
+            case 0: state_name = "unsubscribed"; break;
+            case 1: state_name = "subscribing"; break;
+            case 2: state_name = "active"; break;
+            case 3: state_name = "bootstrapping"; break;
+            case 4: state_name = "denied"; break;
+            default: state_name = "unsubscribed"; break;
+        }
+        obj.set("state", val(state_name));
+        obj.set("lastAccessedAt", val(st.last_accessed_at));
+        obj.set("pinned", val(st.pinned));
+        return obj;
+    }
+
+    val syncV2GetScopeStatus(const std::string& scope_key) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            return scope_status_to_js(ref_->get()->sync_v2_get_scope_status(scope_key));
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2GetScopeStatus failed: ") + e.what());
+        }
+        return val::object();
+    }
+
+    val syncV2ListScopes() {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            auto list = ref_->get()->sync_v2_list_scopes();
+            val arr = val::array();
+            for (const auto& st : list) {
+                arr.call<void>("push", scope_status_to_js(st));
+            }
+            return arr;
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2ListScopes failed: ") + e.what());
+        }
+        return val::array();
+    }
+
+    bool syncV2SetScopePinned(const std::string& scope_key, bool pinned) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        try {
+            return ref_->get()->sync_v2_set_scope_pinned(scope_key, pinned);
+        } catch (const std::exception& e) {
+            throw_js_error(std::string("syncV2SetScopePinned failed: ") + e.what());
+        }
+        return false;
+    }
+
+    void syncV2SetOnStateChange(val callback) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        if (sync_v2_state_cb_) { sync_v2_state_cb_->retire(); sync_v2_state_cb_.reset(); }
+        if (callback.isNull() || callback.isUndefined()) {
+            ref_->get()->sync_v2_set_on_state_change(nullptr, nullptr, nullptr);
+            return;
+        }
+        auto ctx = std::make_shared<observer_callback>(std::move(callback));
+        sync_v2_state_cb_ = ctx;
+        auto* holder = new std::shared_ptr<observer_callback>(ctx);
+        ref_->get()->sync_v2_set_on_state_change(
+            holder,
+            [](void* raw_ctx, int32_t state) {
+                auto* shared_ctx = static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                if (!shared_ctx || !(*shared_ctx) || !(*shared_ctx)->active) return;
+                auto cb_ref = *shared_ctx;
+                const char* name = "disconnected";
+                switch (state) {
+                    case 0: name = "disconnected"; break;
+                    case 1: name = "connecting"; break;
+                    case 2: name = "awaiting_hello_ack"; break;
+                    case 3: name = "ready"; break;
+                    case 4: name = "closing"; break;
+                    case 5: name = "closed"; break;
+                    default: break;
+                }
+                auto fn = cb_ref->callback;
+                fn(val(std::string(name)));
+            },
+            [](void* raw_ctx) {
+                delete static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+            });
+    }
+
+    void syncV2SetOnScopeState(val callback) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        if (sync_v2_scope_cb_) { sync_v2_scope_cb_->retire(); sync_v2_scope_cb_.reset(); }
+        if (callback.isNull() || callback.isUndefined()) {
+            ref_->get()->sync_v2_set_on_scope_state(nullptr, nullptr, nullptr);
+            return;
+        }
+        auto ctx = std::make_shared<observer_callback>(std::move(callback));
+        sync_v2_scope_cb_ = ctx;
+        auto* holder = new std::shared_ptr<observer_callback>(ctx);
+        ref_->get()->sync_v2_set_on_scope_state(
+            holder,
+            [](void* raw_ctx, const char* scope_key, int32_t status, uint64_t watermark_seq, const char* err_msg) {
+                auto* shared_ctx = static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                if (!shared_ctx || !(*shared_ctx) || !(*shared_ctx)->active) return;
+                auto cb_ref = *shared_ctx;
+                val evt = val::object();
+                evt.set("scopeKey", val(scope_key ? std::string(scope_key) : std::string()));
+                evt.set("status", val(status));
+                evt.set("watermarkSeq", val(static_cast<double>(watermark_seq)));
+                evt.set("errorMessage", val(err_msg ? std::string(err_msg) : std::string()));
+                auto fn = cb_ref->callback;
+                fn(evt);
+            },
+            [](void* raw_ctx) {
+                delete static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+            });
+    }
+
+    void syncV2SetOnError(val callback) {
+        if (!ref_) throw_js_error("Lattice has been released");
+        if (sync_v2_error_cb_) { sync_v2_error_cb_->retire(); sync_v2_error_cb_.reset(); }
+        if (callback.isNull() || callback.isUndefined()) {
+            ref_->get()->sync_v2_set_on_error(nullptr, nullptr, nullptr);
+            return;
+        }
+        auto ctx = std::make_shared<observer_callback>(std::move(callback));
+        sync_v2_error_cb_ = ctx;
+        auto* holder = new std::shared_ptr<observer_callback>(ctx);
+        ref_->get()->sync_v2_set_on_error(
+            holder,
+            [](void* raw_ctx, const char* error, int64_t len) {
+                auto* shared_ctx = static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+                if (!shared_ctx || !(*shared_ctx) || !(*shared_ctx)->active) return;
+                auto cb_ref = *shared_ctx;
+                std::string msg = (error && len > 0) ? std::string(error, static_cast<size_t>(len))
+                                                     : (error ? std::string(error) : std::string());
+                auto fn = cb_ref->callback;
+                fn(val(msg));
+            },
+            [](void* raw_ctx) {
+                delete static_cast<std::shared_ptr<observer_callback>*>(raw_ctx);
+            });
+    }
+
 private:
     swift_lattice_ref* ref_ = nullptr;
     // Core copies observer callbacks into queued batches. Shared contexts
@@ -2286,7 +3046,12 @@ private:
         std::shared_ptr<observer_callback> context;
     };
     std::unordered_map<uint64_t, observer_registration> observer_callbacks_;
+    std::unordered_map<uint64_t, std::shared_ptr<observer_callback>> scoped_table_observers_;
+    std::unordered_map<uint64_t, std::shared_ptr<observer_callback>> ephemeral_observers_;
     std::shared_ptr<observer_callback> progress_callback_;
+    std::shared_ptr<observer_callback> sync_v2_state_cb_;
+    std::shared_ptr<observer_callback> sync_v2_scope_cb_;
+    std::shared_ptr<observer_callback> sync_v2_error_cb_;
     uint64_t progress_callback_id_ = 0;
 
     void remove_core_observer(uint64_t id, const observer_registration& registration) {
@@ -2343,6 +3108,33 @@ private:
         if (progress_callback_) {
             progress_callback_->retire();
             progress_callback_.reset();
+        }
+        if (sync_v2_state_cb_) {
+            sync_v2_state_cb_->retire();
+            sync_v2_state_cb_.reset();
+            if (ref_) try { ref_->get()->sync_v2_set_on_state_change(nullptr, nullptr, nullptr); } catch (...) {}
+        }
+        if (sync_v2_scope_cb_) {
+            sync_v2_scope_cb_->retire();
+            sync_v2_scope_cb_.reset();
+            if (ref_) try { ref_->get()->sync_v2_set_on_scope_state(nullptr, nullptr, nullptr); } catch (...) {}
+        }
+        if (sync_v2_error_cb_) {
+            sync_v2_error_cb_->retire();
+            sync_v2_error_cb_.reset();
+            if (ref_) try { ref_->get()->sync_v2_set_on_error(nullptr, nullptr, nullptr); } catch (...) {}
+        }
+        while (!scoped_table_observers_.empty()) {
+            auto it = scoped_table_observers_.begin();
+            it->second->retire();
+            if (ref_) try { ref_->get()->remove_scoped_table_observer(it->first); } catch (...) {}
+            scoped_table_observers_.erase(it);
+        }
+        while (!ephemeral_observers_.empty()) {
+            auto it = ephemeral_observers_.begin();
+            it->second->retire();
+            if (ref_) try { ref_->get()->sync_v2_remove_ephemeral_observer(it->first); } catch (...) {}
+            ephemeral_observers_.erase(it);
         }
         while (!observer_callbacks_.empty()) {
             auto it = observer_callbacks_.begin();
@@ -2503,6 +3295,7 @@ EMSCRIPTEN_BINDINGS(lattice) {
         .function("getLinkList", &JsDynamicObject::getLinkList);
 
     class_<JsLattice>("Lattice")
+        .class_function("openV2", &JsLattice::openV2)
         .constructor<std::string, val>()
         .constructor<std::string, val, bool>()
         .constructor<std::string, val, std::string, std::string>()
@@ -2517,6 +3310,7 @@ EMSCRIPTEN_BINDINGS(lattice) {
         .function("remove", &JsLattice::remove)
         .function("beginWrite", &JsLattice::beginWrite)
         .function("commitWrite", &JsLattice::commitWrite)
+        .function("rollbackWrite", &JsLattice::rollbackWrite)
         .function("createObject", &JsLattice::createObject)
         .function("debugQueryCount", &JsLattice::debugQueryCount)
         .function("debugListTables", &JsLattice::debugListTables)
@@ -2558,5 +3352,34 @@ EMSCRIPTEN_BINDINGS(lattice) {
         .function("clearSyncFilter", &JsLattice::clearSyncFilter)
         .function("compactAuditLog", &JsLattice::compactAuditLog)
         .function("safeCompactAuditLog", &JsLattice::safeCompactAuditLog)
-        .function("generateHistory", &JsLattice::generateHistory);
+        .function("generateHistory", &JsLattice::generateHistory)
+        // ScopedLattice & Binary Sync v2 (LatticeCore 4.0.0 / LatticeJS 2.0)
+        .function("getPendingSyncV2OutboxCount", &JsLattice::getPendingSyncV2OutboxCount)
+        .function("addInScope", &JsLattice::addInScope)
+        .function("addObjectInScope", &JsLattice::addObjectInScope)
+        .function("addBulkInScope", &JsLattice::addBulkInScope)
+        .function("objectsInScope", &JsLattice::objectsInScope)
+        .function("countInScope", &JsLattice::countInScope)
+        .function("ftsQueryInScope", &JsLattice::ftsQueryInScope)
+        .function("nearestNeighborsInScope", &JsLattice::nearestNeighborsInScope)
+        .function("observeTableInScope", &JsLattice::observeTableInScope)
+        .function("removeScopedTableObserver", &JsLattice::removeScopedTableObserver)
+        .function("evictScope", &JsLattice::evictScope)
+        .function("touchScope", &JsLattice::touchScope)
+        .function("enableSyncV2", &JsLattice::enableSyncV2)
+        .function("disableSyncV2", &JsLattice::disableSyncV2)
+        .function("syncV2State", &JsLattice::syncV2State)
+        .function("isSyncV2Connected", &JsLattice::isSyncV2Connected)
+        .function("syncV2Subscribe", &JsLattice::syncV2Subscribe)
+        .function("syncV2Unsubscribe", &JsLattice::syncV2Unsubscribe)
+        .function("syncV2RefreshAuth", &JsLattice::syncV2RefreshAuth)
+        .function("syncV2SendEphemeral", &JsLattice::syncV2SendEphemeral)
+        .function("syncV2ObserveEphemeral", &JsLattice::syncV2ObserveEphemeral)
+        .function("syncV2RemoveEphemeralObserver", &JsLattice::syncV2RemoveEphemeralObserver)
+        .function("syncV2GetScopeStatus", &JsLattice::syncV2GetScopeStatus)
+        .function("syncV2ListScopes", &JsLattice::syncV2ListScopes)
+        .function("syncV2SetScopePinned", &JsLattice::syncV2SetScopePinned)
+        .function("syncV2SetOnStateChange", &JsLattice::syncV2SetOnStateChange)
+        .function("syncV2SetOnScopeState", &JsLattice::syncV2SetOnScopeState)
+        .function("syncV2SetOnError", &JsLattice::syncV2SetOnError);
 }

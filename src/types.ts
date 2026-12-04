@@ -67,7 +67,18 @@ export type ModelConstructor<T = any> = new (...args: any[]) => T;
 
 // WASM module interface (what Embind exports)
 export interface LatticeWasmModule {
-    Lattice: new (path: string, schemas: SchemaEntry[]) => LatticeWasm;
+    Lattice: {
+        new (path: string, schemas: SchemaEntry[]): LatticeWasm;
+        openV2?(
+            path: string,
+            schemas: SchemaEntry[],
+            options?: {
+                localHistory?: LocalHistoryMode;
+                localHistoryMaxRows?: number;
+                schemaVersion?: number;
+            }
+        ): LatticeWasm;
+    };
 }
 
 export interface LatticeWasm {
@@ -95,6 +106,7 @@ export interface LatticeWasm {
     remove(tableName: string, id: number): boolean;
     beginWrite(): void;
     commitWrite(): void;
+    rollbackWrite?(): void;
     path: string;
     debugListTables(): string;
     debugQueryCount(sql: string): number;
@@ -153,6 +165,69 @@ export interface LatticeWasm {
     safeCompactAuditLog(staleSeconds: number): void;
     generateHistory(): void;
     walCheckpoint(): void;
+
+    // ScopedLattice & Binary Sync v2 (LatticeCore 4.0.0 / LatticeJS 2.0)
+    getPendingSyncV2OutboxCount?(): number;
+    addInScope?(tableName: string, obj: Record<string, any>, scopeKey: string): number;
+    addObjectInScope?(tableName: string, dynamicObject: any, scopeKey: string): any;
+    addBulkInScope?(tableName: string, objects: Record<string, any>[], scopeKey: string): { id: number; globalId: string }[];
+    objectsInScope?(
+        tableName: string,
+        scopeKey: string,
+        whereClause: string | null,
+        orderBy: string | null,
+        limit: number | null,
+        offset: number | null,
+        groupBy?: string | null,
+        distinctBy?: string | null
+    ): Record<string, any>[];
+    countInScope?(
+        tableName: string,
+        scopeKey: string,
+        whereClause: string | null,
+        groupBy?: string | null,
+        distinctBy?: string | null
+    ): number;
+    ftsQueryInScope?(
+        tableName: string,
+        columnName: string,
+        searchText: string,
+        limit: number,
+        scopeKey: string
+    ): Record<string, any>[];
+    nearestNeighborsInScope?(
+        tableName: string,
+        columnName: string,
+        queryVector: Float32Array,
+        k: number,
+        metric: number,
+        whereClause: string | null,
+        scopeKey: string
+    ): { globalId: string; distance: number }[];
+    observeTableInScope?(
+        scopeKey: string,
+        tableName: string,
+        callback: (change: CollectionChange) => void
+    ): number;
+    removeScopedTableObserver?(observerId: number): void;
+    evictScope?(scopeKey: string): EvictScopeResult;
+    touchScope?(scopeKey: string): void;
+    enableSyncV2?(options: SyncV2Config): boolean;
+    disableSyncV2?(): void;
+    syncV2State?(): SyncV2State;
+    isSyncV2Connected?(): boolean;
+    syncV2Subscribe?(scopeKeys: string[]): boolean;
+    syncV2Unsubscribe?(scopeKeys: string[]): boolean;
+    syncV2RefreshAuth?(authMode: number, authToken: string): boolean;
+    syncV2SendEphemeral?(scopeKey: string, streamId: string, seq: number, payload: Uint8Array | string): boolean;
+    syncV2ObserveEphemeral?(callback: (delta: EphemeralDelta) => void): number;
+    syncV2RemoveEphemeralObserver?(observerId: number): void;
+    syncV2GetScopeStatus?(scopeKey: string): ScopeStatus;
+    syncV2ListScopes?(): ScopeStatus[];
+    syncV2SetScopePinned?(scopeKey: string, pinned: boolean): boolean;
+    syncV2SetOnStateChange?(callback: ((state: SyncV2State) => void) | null): void;
+    syncV2SetOnScopeState?(callback: ((event: ScopeStateEvent) => void) | null): void;
+    syncV2SetOnError?(callback: ((error: string) => void) | null): void;
 }
 
 /// WS lifecycle for the sync connection. A rejected handshake (401/402
@@ -210,6 +285,99 @@ export interface TableChanges {
     addedColumns: string[];
     removedColumns: string[];
     changedColumns: string[];
+}
+
+// ============================================================================
+// Sync v2, ScopedLattice & OPFS LRU Types (LatticeJS 2.0 / LatticeCore 4.0)
+// ============================================================================
+
+export type LocalHistoryMode = 'none' | 'boundedHeaderRing' | 'fullAuditLog';
+
+export type SyncV2AuthMode = 'bearer' | 'transportManaged';
+
+export type SyncV2State =
+    | 'disconnected'
+    | 'connecting'
+    | 'awaiting_hello_ack'
+    | 'ready'
+    | 'closing'
+    | 'closed';
+
+export type ScopeState =
+    | 'unsubscribed'
+    | 'subscribing'
+    | 'active'
+    | 'bootstrapping'
+    | 'denied';
+
+export interface SyncV2Config {
+    websocketUrl: string;
+    authMode?: SyncV2AuthMode;
+    authToken?: string;
+    clientId?: string;
+    actorHash?: number;
+    schemaDigest?: Uint8Array;
+    maxFrameBytes?: number;
+    enableZstd?: boolean;
+    enableIntern?: boolean;
+    autoReconnect?: boolean;
+    /** Scopes to subscribe immediately after enabling Sync v2. */
+    initialScopes?: string[];
+    /** Scopes exempt from automatic warm-scope LRU eviction (e.g. 'catalog', 'fleet'). */
+    pinnedScopes?: string[];
+}
+
+export interface ScopeStatus {
+    scopeKey: string;
+    watermarkSeq: number;
+    state: ScopeState;
+    lastAccessedAt: number;
+    pinned: boolean;
+}
+
+export interface ScopeStateEvent {
+    scopeKey: string;
+    status: number;
+    watermarkSeq: number;
+    errorMessage: string;
+}
+
+export interface EvictScopeResult {
+    modelRowsDeleted: number;
+    linkRowsDeleted: number;
+    unionRowsDeleted: number;
+    geoListRowsDeleted: number;
+    vecRowsDeleted: number;
+    hlcRowsDeleted: number;
+}
+
+export interface EphemeralDelta {
+    scopeKey: string;
+    streamId: string;
+    seq: number;
+    payload: Uint8Array;
+}
+
+export interface WarmScopeLRUOptions {
+    /** Maximum number of unpinned warm scopes retained locally before auto-evict. Default: 8. */
+    maxUnpinnedScopes?: number;
+    /** Scopes permanently exempt from LRU eviction. */
+    pinnedScopes?: string[];
+    /** Callback fired whenever a cold scope is auto-evicted. */
+    onEvict?: (scopeKey: string, result?: EvictScopeResult) => void;
+}
+
+export interface PrincipalStoreKey {
+    principalId: string;
+    workspaceId: string;
+    /** Optional prefix; defaults to 'orbital-v2'. */
+    prefix?: string;
+}
+
+export interface WipeStorageResult {
+    readonly path: string;
+    readonly opfsDeleted: boolean;
+    readonly memfsDeleted: boolean;
 }
 
 // Type inference helpers

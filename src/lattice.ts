@@ -1,8 +1,41 @@
 // Main Lattice class - user-facing API
-import type { SchemaEntry, ModelConstructor, LatticeObject, LatticeWasm, LatticeWasmModule, CollectionChange, SyncProgress, SyncFilter, MigrationContext, TableChanges, SyncStateInfo, LatticeCloseOptions, LatticeCloseResult } from './types';
+import type {
+    SchemaEntry,
+    ModelConstructor,
+    LatticeObject,
+    LatticeWasm,
+    LatticeWasmModule,
+    CollectionChange,
+    SyncProgress,
+    SyncFilter,
+    MigrationContext,
+    TableChanges,
+    SyncStateInfo,
+    LatticeCloseOptions,
+    LatticeCloseResult,
+    LocalHistoryMode,
+    SyncV2AuthMode,
+    SyncV2Config,
+    SyncV2State,
+    ScopeStatus,
+    ScopeStateEvent,
+    EvictScopeResult,
+    EphemeralDelta,
+    WarmScopeLRUOptions,
+    PrincipalStoreKey,
+    WipeStorageResult,
+} from './types';
 import { buildSchemas, getTableName, isModel, getPropertySchemas, hydrateInstance } from './decorators';
 import { setWasmModule, DYNAMIC_OBJECT, PROPERTY_SCHEMA, LATTICE_REF } from './storage';
 import { Results } from './results';
+import { ScopedLattice } from './scoped-lattice';
+import {
+    WarmScopeLRU,
+    principalScopedStorePath,
+    opfsSnapshotFileName,
+    wipePrincipalStorage,
+    OPFS_SNAPSHOT_DIR,
+} from './opfs-lru';
 import { safeRandomUUID } from './uuid';
 import {
     installSyncSocketTracker,
@@ -112,6 +145,7 @@ export class Lattice {
      *  the world (found live: "BindingError: Cannot pass deleted object"
      *  from the un-retired initial-save timer firing after close). */
     private persistentFinalFlush: (() => Promise<'saved' | 'unavailable' | 'error'>) | null = null;
+    private drainInFlightSnapshot: (() => Promise<void>) | null = null;
     /** The sync WebSocket(s) this instance holds — see ./sync-socket. Empty
      *  when sync is not configured. */
     private syncSockets: TrackedSyncSocket[] = [];
@@ -125,6 +159,9 @@ export class Lattice {
     private closePromise: Promise<LatticeCloseResult> | null = null;
     private nativeCleanupResult: LatticeCloseResult['native'] | null = null;
     private readonly observerDisposers = new Set<() => void>();
+    private syncV2Configured = false;
+    private warmScopeLru: WarmScopeLRU | null = null;
+    private readonly storePath: string;
 
     private constructor(
         db: LatticeWasm,
@@ -132,10 +169,12 @@ export class Lattice {
         modelMap: Map<string, ModelConstructor>,
         private readonly syncState: InstanceSyncState,
         private readonly syncConfigured: boolean,
+        storePath: string,
     ) {
         this.db = db;
         this.schemas = schemas;
         this.modelMap = modelMap;
+        this.storePath = storePath;
     }
 
     /**
@@ -264,8 +303,30 @@ export class Lattice {
             resumePendingFrom?: string;
             /** Result of the `resumePendingFrom` drain, when it runs. */
             onResumePending?: (report: DrainReport) => void;
+            /**
+             * Local AuditLog history mode (LatticeCore 4.0 / Epoch 10).
+             * Defaults to `'none'` when `syncV2` is configured (single-context
+             * Wasm needs zero local AuditLog bloat).
+             */
+            localHistory?: LocalHistoryMode;
+            /** Ring cap when `localHistory === 'boundedHeaderRing'` (default: 8192). */
+            localHistoryMaxRows?: number;
+            /**
+             * Enable multiplexed binary Sync v2 (`lattice.sync.v2` via C++
+             * `synchronizer_v2`). Mutually exclusive with legacy Sync v1 `sync`.
+             */
+            syncV2?: SyncV2Config;
+            /**
+             * Automatic warm-scope LRU eviction budget (default: 8 unpinned
+             * scopes when `syncV2` is enabled; pass `false` to disable).
+             */
+            warmScopeLru?: WarmScopeLRUOptions | false;
         }
     ): Promise<Lattice> {
+        if (options?.sync?.websocketUrl && options?.syncV2?.websocketUrl) {
+            throw new RangeError('Cannot enable both Sync v1 (sync) and Sync v2 (syncV2) on the same Lattice instance.');
+        }
+
         // Build schemas from models
         const schemas = buildSchemas(models);
 
@@ -278,7 +339,8 @@ export class Lattice {
             }
         }
 
-        const state = new InstanceSyncState(safeRandomUUID(), !!options?.sync?.websocketUrl);
+        const effectiveSyncUrl = options?.syncV2?.websocketUrl || options?.sync?.websocketUrl;
+        const state = new InstanceSyncState(safeRandomUUID(), !!effectiveSyncUrl);
         if (options?.onSyncState) state.subscribe(options.onSyncState);
         try {
             // Load WASM module if not already loaded (needed for main thread)
@@ -286,62 +348,114 @@ export class Lattice {
 
             const isInMemory = path === ':memory:' || path.startsWith(':memory:');
             const syncConfig = options?.sync;
+            const syncV2Config = options?.syncV2;
+            const useV2Open = Boolean(syncV2Config || options?.localHistory !== undefined);
+            const v2OpenOptions = useV2Open
+                ? {
+                    localHistory: options?.localHistory ?? ('none' as LocalHistoryMode),
+                    localHistoryMaxRows: options?.localHistoryMaxRows,
+                    schemaVersion: options?.schemaVersion,
+                }
+                : undefined;
             const schemaVersion = options?.schemaVersion;
             const migrationFn = options?.migration;
             let lattice: Lattice;
 
+            const constructNative = (): LatticeWasm => {
+                if (v2OpenOptions) {
+                    const db = typeof wasmModule.Lattice.openV2 === 'function'
+                        ? wasmModule.Lattice.openV2(path, schemas, v2OpenOptions)
+                        : new wasmModule.Lattice(path, schemas);
+                    if (syncV2Config) {
+                        if (typeof db.enableSyncV2 !== 'function') {
+                            throw new Error('Sync v2 requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+                        }
+                        db.enableSyncV2(syncV2Config);
+                    }
+                    return db;
+                }
+                if (isInMemory && schemaVersion && migrationFn) {
+                    // Migration-aware constructor
+                    const jsMigrationCallback = (ctx: any) => {
+                        const migrationCtx: MigrationContext = {
+                            pendingChanges: () => ctx.pendingChanges as TableChanges[],
+                            hasChangesFor: (tableName: string) => {
+                                return (ctx.pendingChanges as TableChanges[]).some(
+                                    (c: TableChanges) => c.tableName === tableName &&
+                                        (c.addedColumns.length > 0 || c.removedColumns.length > 0 || c.changedColumns.length > 0)
+                                );
+                            },
+                            renameProperty: (tableName: string, oldName: string, newName: string) => {
+                                // Call C++ via the context pointer
+                                wasmModule._migration_rename_property(ctx._ctx_ptr, tableName, oldName, newName);
+                            },
+                            deleteAll: (tableName: string) => {
+                                wasmModule._migration_delete_all(ctx._ctx_ptr, tableName);
+                            },
+                            executeSql: (sql: string) => {
+                                wasmModule._migration_execute_sql(ctx._ctx_ptr, sql);
+                            },
+                            enumerateObjects: () => {
+                                // Complex operation — not exposed in initial version
+                                console.warn('enumerateObjects not yet supported in WASM migrations');
+                            },
+                        };
+                        migrationFn(migrationCtx);
+                    };
+                    return new wasmModule.Lattice(
+                        path, schemas,
+                        syncConfig?.websocketUrl || '', syncConfig?.authToken || '',
+                        schemaVersion, jsMigrationCallback
+                    );
+                } else if (syncConfig?.websocketUrl) {
+                    console.log('[Lattice] Sync enabled:', syncConfig.websocketUrl);
+                    return new wasmModule.Lattice(path, schemas, syncConfig.websocketUrl, syncConfig.authToken || '');
+                } else {
+                    return new wasmModule.Lattice(path, schemas);
+                }
+            };
+
             if (isInMemory) {
                 // In-memory: just use main thread
                 console.log('[Lattice] Creating in-memory database');
-                const makeDb = (): LatticeWasm => {
-                    if (schemaVersion && migrationFn) {
-                        // Migration-aware constructor
-                        const jsMigrationCallback = (ctx: any) => {
-                            const migrationCtx: MigrationContext = {
-                                pendingChanges: () => ctx.pendingChanges as TableChanges[],
-                                hasChangesFor: (tableName: string) => {
-                                    return (ctx.pendingChanges as TableChanges[]).some(
-                                        (c: TableChanges) => c.tableName === tableName &&
-                                            (c.addedColumns.length > 0 || c.removedColumns.length > 0 || c.changedColumns.length > 0)
-                                    );
-                                },
-                                renameProperty: (tableName: string, oldName: string, newName: string) => {
-                                    // Call C++ via the context pointer
-                                    wasmModule._migration_rename_property(ctx._ctx_ptr, tableName, oldName, newName);
-                                },
-                                deleteAll: (tableName: string) => {
-                                    wasmModule._migration_delete_all(ctx._ctx_ptr, tableName);
-                                },
-                                executeSql: (sql: string) => {
-                                    wasmModule._migration_execute_sql(ctx._ctx_ptr, sql);
-                                },
-                                enumerateObjects: () => {
-                                    // Complex operation — not exposed in initial version
-                                    console.warn('enumerateObjects not yet supported in WASM migrations');
-                                },
-                            };
-                            migrationFn(migrationCtx);
-                        };
-                        return new wasmModule.Lattice(
-                            path, schemas,
-                            syncConfig?.websocketUrl || '', syncConfig?.authToken || '',
-                            schemaVersion, jsMigrationCallback
-                        );
-                    } else if (syncConfig?.websocketUrl) {
-                        console.log('[Lattice] Sync enabled:', syncConfig.websocketUrl);
-                        return new wasmModule.Lattice(path, schemas, syncConfig.websocketUrl, syncConfig.authToken || '');
-                    } else {
-                        return new wasmModule.Lattice(path, schemas);
-                    }
-                };
-                const { db, sockets } = await Lattice.constructWithSyncSocket(syncConfig?.websocketUrl, makeDb, state);
-                lattice = new Lattice(db, schemas, modelMap, state, !!syncConfig?.websocketUrl);
+                const { db, sockets } = await Lattice.constructWithSyncSocket(effectiveSyncUrl, constructNative, state);
+                lattice = new Lattice(db, schemas, modelMap, state, !!effectiveSyncUrl, path);
                 lattice.syncSockets = sockets;
                 lattice.startSyncSocketWatch();
             } else {
                 // Persistent: same main-thread wasm, snapshotted to and restored
                 // from OPFS. See openPersistent.
-                lattice = await Lattice.openPersistent(path, schemas, modelMap, state, syncConfig);
+                lattice = await Lattice.openPersistent(path, schemas, modelMap, state, effectiveSyncUrl, constructNative);
+            }
+
+            if (syncV2Config) {
+                lattice.syncV2Configured = true;
+            }
+
+            // Initialize automatic warm-scope LRU eviction (default 8 unpinned scopes on Sync v2,
+            // or whenever explicitly configured via options.warmScopeLru).
+            if (options?.warmScopeLru !== false && (syncV2Config || options?.warmScopeLru)) {
+                const lruOpts = typeof options?.warmScopeLru === 'object' ? options.warmScopeLru : {};
+                const mergedPins = Array.from(new Set([
+                    ...(syncV2Config?.pinnedScopes ?? []),
+                    ...(lruOpts.pinnedScopes ?? []),
+                ]));
+                lattice.warmScopeLru = new WarmScopeLRU(
+                    (coldScope) => lattice.evictInternal(coldScope),
+                    { ...lruOpts, pinnedScopes: mergedPins }
+                );
+                if (typeof lattice.db.syncV2ListScopes === 'function') {
+                    try {
+                        lattice.warmScopeLru.seed(lattice.db.syncV2ListScopes());
+                    } catch { /* ignore if table not yet populated */ }
+                }
+                for (const pin of mergedPins) {
+                    try { lattice.db.syncV2SetScopePinned?.(pin, true); } catch { /* best-effort */ }
+                }
+            }
+
+            if (syncV2Config?.initialScopes && syncV2Config.initialScopes.length > 0) {
+                lattice.subscribe(syncV2Config.initialScopes);
             }
 
             // Rescue whatever the store this one replaces never managed to upload.
@@ -349,7 +463,7 @@ export class Lattice {
             if (options?.resumePendingFrom) {
                 lattice.scheduleResumeDrain(
                     options.resumePendingFrom,
-                    !!syncConfig?.websocketUrl,
+                    !!effectiveSyncUrl,
                     options.onResumePending,
                 );
             }
@@ -358,6 +472,27 @@ export class Lattice {
             state.fail(); state.retire();
             throw error;
         }
+    }
+
+    /**
+     * Open a persistent store keyed strictly by principal & workspace:
+     * `orbital-v2-${principalId}-${workspaceId}.sqlite`.
+     */
+    static async openForPrincipal(
+        principal: PrincipalStoreKey,
+        models: ModelConstructor[],
+        options?: Parameters<typeof Lattice.open>[2],
+    ): Promise<Lattice> {
+        const path = principalScopedStorePath(principal);
+        return Lattice.open(path, models, options);
+    }
+
+    /**
+     * Wipe OPFS snapshot & Emscripten MEMFS files for a store path or
+     * principal key (e.g. on 401 unauthorized or user sign-out).
+     */
+    static async wipeStorage(pathOrPrincipal: string | PrincipalStoreKey): Promise<WipeStorageResult> {
+        return wipePrincipalStorage(pathOrPrincipal, { wasmFS: wasmModule?.FS ?? null });
     }
 
     /**
@@ -378,7 +513,8 @@ export class Lattice {
         schemas: SchemaEntry[],
         modelMap: Map<string, ModelConstructor>,
         state: InstanceSyncState,
-        syncConfig?: { websocketUrl: string; authToken?: string }
+        syncUrl: string | undefined,
+        constructNative: () => LatticeWasm,
     ): Promise<Lattice> {
         console.log('[Lattice] Opening persistent database:', path);
 
@@ -389,14 +525,8 @@ export class Lattice {
         }
 
         // Open with named path (MEMFS) + sync
-        const { db, sockets } = await Lattice.constructWithSyncSocket(syncConfig?.websocketUrl, () => {
-            if (syncConfig?.websocketUrl) {
-                console.log('[Lattice] Sync enabled:', syncConfig.websocketUrl);
-                return new wasmModule.Lattice(path, schemas, syncConfig.websocketUrl, syncConfig.authToken || '');
-            }
-            return new wasmModule.Lattice(path, schemas);
-        }, state);
-        const lattice = new Lattice(db, schemas, modelMap, state, !!syncConfig?.websocketUrl);
+        const { db, sockets } = await Lattice.constructWithSyncSocket(syncUrl, constructNative, state);
+        const lattice = new Lattice(db, schemas, modelMap, state, !!syncUrl, path);
         lattice.syncSockets = sockets;
         try {
             lattice.startSyncSocketWatch();
@@ -468,6 +598,9 @@ export class Lattice {
             // resume cursor of everything this session applied. Drain any
             // in-flight save first (two concurrent createWritable() streams on
             // one snapshot file would race), then take one final snapshot.
+            lattice.drainInFlightSnapshot = async () => {
+                while (snapshotInFlight) await new Promise((r) => setTimeout(r, 25));
+            };
             lattice.persistentFinalFlush = async () => {
                 while (snapshotInFlight) await new Promise((r) => setTimeout(r, 25));
                 return Lattice.saveSnapshot(path, db);
@@ -526,8 +659,8 @@ export class Lattice {
             if (data.length === 0) return 'unavailable';
 
             const root = await navigator.storage.getDirectory();
-            const dir = await root.getDirectoryHandle('lattice-snapshots', { create: true });
-            const safeName = path.replace(/[^a-z0-9._-]/gi, '_');
+            const dir = await root.getDirectoryHandle(OPFS_SNAPSHOT_DIR, { create: true });
+            const safeName = opfsSnapshotFileName(path);
             const fileHandle = await dir.getFileHandle(safeName, { create: true });
             const writable = await fileHandle.createWritable();
             await writable.write(data.buffer as ArrayBuffer);
@@ -549,8 +682,8 @@ export class Lattice {
             if (!navigator?.storage?.getDirectory) return false;
 
             const root = await navigator.storage.getDirectory();
-            const dir = await root.getDirectoryHandle('lattice-snapshots', { create: false });
-            const safeName = path.replace(/[^a-z0-9._-]/gi, '_');
+            const dir = await root.getDirectoryHandle(OPFS_SNAPSHOT_DIR, { create: false });
+            const safeName = opfsSnapshotFileName(path);
             const fileHandle = await dir.getFileHandle(safeName, { create: false });
             const file = await fileHandle.getFile();
             const data = new Uint8Array(await file.arrayBuffer());
@@ -1074,8 +1207,244 @@ export class Lattice {
             this.db.commitWrite();
             return result;
         } catch (error) {
+            try { this.db.rollbackWrite?.(); } catch { /* ignore rollback errors */ }
             throw error;
         }
+    }
+
+    /**
+     * Execute a synchronous write transaction.
+     */
+    writeSync<T>(fn: () => T): T {
+        this.assertOpen();
+        this.db.beginWrite();
+        try {
+            const result = fn();
+            this.assertOpen();
+            this.db.commitWrite();
+            return result;
+        } catch (error) {
+            try { this.db.rollbackWrite?.(); } catch { /* ignore rollback errors */ }
+            throw error;
+        }
+    }
+
+    // ========================================================================
+    // ScopedLattice & Binary Sync v2 API (LatticeJS 2.0 / LatticeCore 4.0)
+    // ========================================================================
+
+    /** @internal Exposed for ScopedLattice delegation. */
+    get _wasmDb(): LatticeWasm {
+        return this.db;
+    }
+
+    /** @internal Exposed for ScopedLattice delegation. */
+    _assertOpen(): void {
+        this.assertOpen();
+    }
+
+    /** @internal Exposed for ScopedLattice delegation. */
+    _touchScope(scopeKey: string): void {
+        try { this.db.touchScope?.(scopeKey); } catch { /* ignore if unsupported */ }
+        this.warmScopeLru?.touch(scopeKey);
+    }
+
+    /** @internal Exposed for ScopedLattice delegation. */
+    _hydrateFromData<T>(modelClass: ModelConstructor<T>, data: Record<string, unknown>): T {
+        return this.dataToInstance(modelClass, data);
+    }
+
+    /** @internal Exposed for ScopedLattice delegation. */
+    _observeWhileOpen(register: (active: () => boolean) => () => void): () => void {
+        return this.observeWhileOpen(register);
+    }
+
+    /** Return a lightweight scope-bound view (`ScopedLattice`) sharing this store. */
+    scoped(scopeKey: string): ScopedLattice {
+        this.assertOpen();
+        const view = new ScopedLattice(this, scopeKey);
+        this._touchScope(scopeKey);
+        return view;
+    }
+
+    /** Dynamically subscribe to one or more Sync v2 scopes. */
+    subscribe(scopes: string[]): boolean {
+        this.assertOpen();
+        if (scopes.length === 0) return true;
+        if (typeof this.db.syncV2Subscribe !== 'function') {
+            throw new Error('subscribe() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        const ok = this.db.syncV2Subscribe(scopes);
+        for (const s of scopes) {
+            this._touchScope(s);
+        }
+        return ok;
+    }
+
+    /** Dynamically unsubscribe from one or more Sync v2 scopes. */
+    unsubscribe(scopes: string[]): boolean {
+        this.assertOpen();
+        if (scopes.length === 0) return true;
+        if (typeof this.db.syncV2Unsubscribe !== 'function') {
+            throw new Error('unsubscribe() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.db.syncV2Unsubscribe(scopes);
+    }
+
+    private evictInternal(scopeKey: string): EvictScopeResult {
+        if (typeof this.db.evictScope !== 'function') {
+            throw new Error('evict() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.db.evictScope(scopeKey);
+    }
+
+    /**
+     * Outbox-suppressed local eviction of a cold scope (`EVICT != DELETE`).
+     * Unsubscribes if active, clears local rows across model/link/union/geo/FTS5/vec0
+     * tables, resets watermark to 0, and never emits upstream deletes.
+     */
+    evict(scopeKey: string): EvictScopeResult {
+        this.assertOpen();
+        this.warmScopeLru?.forget(scopeKey);
+        return this.evictInternal(scopeKey);
+    }
+
+    /** Pin or unpin a scope with respect to automatic warm-scope LRU eviction. */
+    setScopePinned(scopeKey: string, pinned: boolean): boolean {
+        this.assertOpen();
+        if (pinned) {
+            this.warmScopeLru?.pin(scopeKey);
+        } else {
+            this.warmScopeLru?.unpin(scopeKey);
+        }
+        return this.db.syncV2SetScopePinned?.(scopeKey, pinned) ?? true;
+    }
+
+    /** Inspect persisted Sync v2 watermark, state, and pin flag for `scopeKey`. */
+    getScopeStatus(scopeKey: string): ScopeStatus {
+        this.assertOpen();
+        if (typeof this.db.syncV2GetScopeStatus !== 'function') {
+            throw new Error('getScopeStatus() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.db.syncV2GetScopeStatus(scopeKey);
+    }
+
+    /** List all persisted scopes in `_lattice_scopes`. */
+    listScopes(): ScopeStatus[] {
+        this.assertOpen();
+        if (typeof this.db.syncV2ListScopes !== 'function') {
+            throw new Error('listScopes() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.db.syncV2ListScopes();
+    }
+
+    /** Send an unlogged EPHEMERAL_DELTA over Sync v2 (zero SQLite writes). */
+    sendEphemeral(scopeKey: string, streamId: string, seq: number, payload: Uint8Array | string): boolean {
+        this.assertOpen();
+        if (typeof this.db.syncV2SendEphemeral !== 'function') {
+            throw new Error('sendEphemeral() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.db.syncV2SendEphemeral(scopeKey, streamId, seq, payload);
+    }
+
+    /** Observe inbound EPHEMERAL_DELTA frames. Returns an idempotent unsubscribe function. */
+    onEphemeralDelta(callback: (delta: EphemeralDelta) => void): () => void {
+        if (typeof this.db.syncV2ObserveEphemeral !== 'function' || typeof this.db.syncV2RemoveEphemeralObserver !== 'function') {
+            throw new Error('onEphemeralDelta() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        return this.observeWhileOpen(active => {
+            const token = this.db.syncV2ObserveEphemeral!(delta => {
+                if (active()) callback(delta);
+            });
+            return () => this.db.syncV2RemoveEphemeralObserver!(token);
+        });
+    }
+
+    /** Rotate Sync v2 credentials in-place without reconnecting the WebSocket. */
+    refreshSyncAuth(authToken: string, authMode: SyncV2AuthMode = 'bearer'): boolean {
+        this.assertOpen();
+        if (typeof this.db.syncV2RefreshAuth !== 'function') {
+            throw new Error('refreshSyncAuth() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        const modeInt = authMode === 'transportManaged' ? 1 : 0;
+        return this.db.syncV2RefreshAuth(modeInt, authToken);
+    }
+
+    getSyncV2State(): SyncV2State {
+        return this.db.syncV2State?.() ?? 'disconnected';
+    }
+
+    isSyncV2Connected(): boolean {
+        return this.db.isSyncV2Connected?.() ?? false;
+    }
+
+    onSyncV2State(callback: ((state: SyncV2State) => void) | null): () => void {
+        if (typeof this.db.syncV2SetOnStateChange !== 'function') {
+            throw new Error('onSyncV2State() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        if (callback === null) {
+            this.db.syncV2SetOnStateChange(null);
+            return () => {};
+        }
+        return this.observeWhileOpen(active => {
+            this.db.syncV2SetOnStateChange!(st => { if (active()) callback(st); });
+            return () => this.db.syncV2SetOnStateChange?.(null);
+        });
+    }
+
+    onSyncV2ScopeState(callback: ((event: ScopeStateEvent) => void) | null): () => void {
+        if (typeof this.db.syncV2SetOnScopeState !== 'function') {
+            throw new Error('onSyncV2ScopeState() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        if (callback === null) {
+            this.db.syncV2SetOnScopeState(null);
+            return () => {};
+        }
+        return this.observeWhileOpen(active => {
+            this.db.syncV2SetOnScopeState!(ev => { if (active()) callback(ev); });
+            return () => this.db.syncV2SetOnScopeState?.(null);
+        });
+    }
+
+    onSyncV2Error(callback: ((error: string) => void) | null): () => void {
+        if (typeof this.db.syncV2SetOnError !== 'function') {
+            throw new Error('onSyncV2Error() requires a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        }
+        if (callback === null) {
+            this.db.syncV2SetOnError(null);
+            return () => {};
+        }
+        return this.observeWhileOpen(active => {
+            this.db.syncV2SetOnError!(err => { if (active()) callback(err); });
+            return () => this.db.syncV2SetOnError?.(null);
+        });
+    }
+
+    /** Inspect the automatic warm-scope LRU manager (if enabled). */
+    getWarmScopeLRU(): WarmScopeLRU | null {
+        return this.warmScopeLru;
+    }
+
+    /**
+     * Close without writing a final OPFS snapshot and wipe both OPFS and MEMFS
+     * files for this store. Intended for 401 unauthorized / sign-out fencing.
+     */
+    async wipeAndClose(options: LatticeCloseOptions = {}): Promise<{
+        close: LatticeCloseResult;
+        wipe: WipeStorageResult;
+    }> {
+        // Suppress final OPFS snapshot so signed-out data is never written back,
+        // and wait for any already-running periodic OPFS write to finish before
+        // deleting the OPFS entry so it cannot resurrect wiped state.
+        this.persistentFinalFlush = null;
+        const drain = this.drainInFlightSnapshot;
+        this.drainInFlightSnapshot = null;
+        const close = await this.close(options);
+        if (drain) {
+            try { await drain(); } catch { /* best-effort */ }
+        }
+        const wipe = await Lattice.wipeStorage(this.storePath);
+        return { close, wipe };
     }
 
     /**
@@ -1431,6 +1800,19 @@ export class Lattice {
 
     private async finishUploads(timeoutMs: number): Promise<LatticeCloseResult['uploads']> {
         if (timeoutMs === 0) return 'not-requested';
+        if (this.syncV2Configured && typeof this.db.getPendingSyncV2OutboxCount === 'function') {
+            const deadline = performance.now() + timeoutMs;
+            try {
+                for (;;) {
+                    const pending = this.db.getPendingSyncV2OutboxCount();
+                    if (!Number.isSafeInteger(pending) || pending < 0) return 'unavailable';
+                    if (pending === 0) return 'drained';
+                    const remaining = deadline - performance.now();
+                    if (remaining <= 0) return 'timeout';
+                    await new Promise<void>(resolve => setTimeout(resolve, Math.min(25, remaining)));
+                }
+            } catch { return 'unavailable'; }
+        }
         if (!this.syncConfigured || !this.db.getPendingSyncUploadCount || !this.db.requestSyncUpload) return 'unavailable';
         const deadline = performance.now() + timeoutMs;
         try {

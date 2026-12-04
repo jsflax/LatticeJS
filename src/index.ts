@@ -1,7 +1,17 @@
 // LatticeJS - Browser-first Lattice client
 export { Lattice, LogLevel } from './lattice';
+export { ScopedLattice } from './scoped-lattice';
 export { Results } from './results';
 export { List } from './list';
+export {
+    WarmScopeLRU,
+    DEFAULT_WARM_SCOPE_LRU_BUDGET,
+    OPFS_SNAPSHOT_DIR,
+    principalScopedStorePath,
+    opfsSnapshotFileName,
+    wipePrincipalStorage,
+    wipeAllOPFSSnapshots,
+} from './opfs-lru';
 export {
     model, link, list, nullable,
     indexed,
@@ -46,4 +56,16 @@ export type {
     SyncFilter,
     MigrationContext,
     TableChanges,
+    LocalHistoryMode,
+    SyncV2AuthMode,
+    SyncV2Config,
+    SyncV2State,
+    ScopeState,
+    ScopeStatus,
+    ScopeStateEvent,
+    EvictScopeResult,
+    EphemeralDelta,
+    WarmScopeLRUOptions,
+    PrincipalStoreKey,
+    WipeStorageResult,
 } from './types';
