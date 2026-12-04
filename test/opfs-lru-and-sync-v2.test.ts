@@ -211,6 +211,9 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
         let nextId = 1;
         let ephemeralCb: ((d: any) => void) | null = null;
         let rollbacks = 0;
+        let begins = 0;
+        let commits = 0;
+        let failOnText: string | null = null;
 
         class MockDynamicObject {
             values: Record<string, any> = {};
@@ -274,14 +277,21 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
                 };
             }
             addObjectInScope(table: string, dynObj: MockDynamicObject, scopeKey: string) {
+                const text = dynObj.getString('text');
+                if (failOnText && text === failOnText) {
+                    throw new Error(`Forced addObjectInScope failure for ${text}`);
+                }
                 const id = nextId++;
                 const globalId = `gid-${id}`;
                 dynObj.setInt('id', id);
                 dynObj.setString('globalId', globalId);
                 const list = rows.get(table) ?? [];
-                list.push({ id, globalId, scopeKey, text: dynObj.getString('text') });
+                list.push({ id, globalId, scopeKey, text });
                 rows.set(table, list);
                 return dynObj;
+            }
+            addBulkInScope() {
+                throw new Error('ScopedLattice.addAll must use addObjectInScope (not addBulkInScope) for DynamicObject instances');
             }
             objectsInScope(table: string, scopeKey: string, where: string | null) {
                 let list = (rows.get(table) ?? []).filter(r => r.scopeKey === scopeKey);
@@ -313,8 +323,8 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
             removeTableObserver() {}
             observeTableInScope() { return 2; }
             removeScopedTableObserver() {}
-            beginWrite() {}
-            commitWrite() {}
+            beginWrite() { begins++; }
+            commitWrite() { commits++; }
             rollbackWrite() { rollbacks++; }
             walCheckpoint() {}
             getSyncSocket() { return null; }
@@ -348,6 +358,9 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
             ephemeralSent,
             authRefreshes,
             getRollbacks: () => rollbacks,
+            getBegins: () => begins,
+            getCommits: () => commits,
+            setFailOnText: (t: string | null) => { failOnText = t; },
             emitEphemeral: (d: any) => ephemeralCb?.(d),
         };
     }
@@ -409,6 +422,29 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
         expect(await r1.remove(ChatMsg, m2.id!)).toBe(false);
         expect(await r2.count(ChatMsg)).toBe(1);
 
+        // Regression (#88): ScopedLattice.addAll persists properties, marks every instance managed,
+        // wraps in beginWrite/commitWrite, and rolls back on failure.
+        const b1 = new ChatMsg(); b1.text = 'bulk-a';
+        const b2 = new ChatMsg(); b2.text = 'bulk-b';
+        const beginsBefore = harness.getBegins();
+        const commitsBefore = harness.getCommits();
+        const added = await r1.addAll([b1, b2]);
+        expect(added).toEqual([b1, b2]);
+        expect(harness.getBegins()).toBe(beginsBefore + 1);
+        expect(harness.getCommits()).toBe(commitsBefore + 1);
+        expect(b1.id).toBeGreaterThan(0);
+        expect(b1.globalId).toMatch(/^gid-/);
+        expect(b2.id).toBeGreaterThan(0);
+        expect(b2.globalId).toMatch(/^gid-/);
+        expect((await r1.objects(ChatMsg).snapshot()).map(m => m.text)).toEqual(['hello-r1', 'bulk-a', 'bulk-b']);
+
+        const bad = new ChatMsg(); bad.text = 'fail-me';
+        const rollbacksBeforeBulkErr = harness.getRollbacks();
+        harness.setFailOnText('fail-me');
+        await expect(r1.addAll([bad])).rejects.toThrow('Forced addObjectInScope failure');
+        harness.setFailOnText(null);
+        expect(harness.getRollbacks()).toBe(rollbacksBeforeBulkErr + 1);
+
         // Ephemeral sideband filters by scope on ScopedLattice
         const r1Deltas: any[] = [];
         const offEph = r1.onEphemeralDelta(d => r1Deltas.push(d));
@@ -425,14 +461,16 @@ describe('Lattice 2.0 Sync v2, ScopedLattice, and 401 wipeAndClose integration',
         expect(harness.authRefreshes).toEqual([{ mode: 0, tok: 'tok-2' }]);
 
         // writeSync rollback on throw
+        const rollbacksBeforeWriteSync = harness.getRollbacks();
         expect(() => db.writeSync(() => { throw new Error('boom'); })).toThrow('boom');
-        expect(harness.getRollbacks()).toBe(1);
+        expect(harness.getRollbacks()).toBe(rollbacksBeforeWriteSync + 1);
 
-        // Visit 10 unpinned rooms total -> default 8-room LRU auto-evicts room:1 and room:2 while keeping pinned catalog
+        // Visit 10 unpinned rooms total -> default 8-room LRU auto-evicts room:2 then room:1
+        // (r1.addAll promoted room:1 ahead of room:2) while keeping pinned catalog
         for (let i = 3; i <= 10; i++) {
             db.scoped(`room:${i}`);
         }
-        expect(harness.evicted).toEqual(['room:1', 'room:2']);
+        expect(harness.evicted).toEqual(['room:2', 'room:1']);
         expect(db.getWarmScopeLRU()?.unpinnedCount).toBe(8);
         expect(db.getWarmScopeLRU()?.isPinned('catalog')).toBe(true);
 

@@ -2382,13 +2382,15 @@ public:
                 return -1;
             }
             swift_dynamic_object unmanaged_obj(table_name, *schema);
-            auto* obj_ref = new dynamic_object_ref(unmanaged_obj);
-            retainDynamicObjectRef(obj_ref);
-            js_to_dynamic_object(obj_ref, js_obj, schema, ref_->get());
-            ref_->get()->add_in_scope(*obj_ref->get(), scope_key);
-            int64_t id = obj_ref->get_int("id");
-            releaseDynamicObjectRef(obj_ref);
-            return id;
+            struct ref_guard {
+                dynamic_object_ref* ptr;
+                explicit ref_guard(dynamic_object_ref* p) : ptr(p) { retainDynamicObjectRef(ptr); }
+                ~ref_guard() { if (ptr) releaseDynamicObjectRef(ptr); }
+            };
+            ref_guard guard(new dynamic_object_ref(unmanaged_obj));
+            js_to_dynamic_object(guard.ptr, js_obj, schema, ref_->get());
+            ref_->get()->add_in_scope(*guard.ptr->get(), scope_key);
+            return guard.ptr->get_int("id");
         } catch (const std::exception& e) {
             throw_js_error(std::string("addInScope failed: ") + e.what());
         } catch (...) {
@@ -2423,26 +2425,32 @@ public:
                 throw_js_error("Unknown table: " + table_name);
                 return val::array();
             }
+            struct ref_guard {
+                dynamic_object_ref* ptr;
+                explicit ref_guard(dynamic_object_ref* p) : ptr(p) { retainDynamicObjectRef(ptr); }
+                ~ref_guard() { if (ptr) releaseDynamicObjectRef(ptr); }
+            };
             ref_->get()->begin_transaction();
             val result = val::array();
             for (size_t i = 0; i < length; i++) {
                 val js_obj = js_array[i];
                 swift_dynamic_object unmanaged_obj(table_name, *schema);
-                auto* obj_ref = new dynamic_object_ref(unmanaged_obj);
-                retainDynamicObjectRef(obj_ref);
-                js_to_dynamic_object(obj_ref, js_obj, schema, ref_->get());
-                ref_->get()->add_in_scope(*obj_ref->get(), scope_key);
+                ref_guard guard(new dynamic_object_ref(unmanaged_obj));
+                js_to_dynamic_object(guard.ptr, js_obj, schema, ref_->get());
+                ref_->get()->add_in_scope(*guard.ptr->get(), scope_key);
                 val entry = val::object();
-                entry.set("id", val(static_cast<double>(obj_ref->get_int("id"))));
-                entry.set("globalId", val(obj_ref->get_string("globalId")));
+                entry.set("id", val(static_cast<double>(guard.ptr->get_int("id"))));
+                entry.set("globalId", val(guard.ptr->get_string("globalId")));
                 result.call<void>("push", entry);
-                releaseDynamicObjectRef(obj_ref);
             }
             ref_->get()->commit();
             return result;
         } catch (const std::exception& e) {
-            ref_->get()->rollback();
+            try { ref_->get()->rollback(); } catch (...) {}
             throw_js_error(std::string("addBulkInScope failed: ") + e.what());
+        } catch (...) {
+            try { ref_->get()->rollback(); } catch (...) {}
+            throw_js_error("addBulkInScope failed: unknown error");
         }
         return val::array();
     }
@@ -2534,23 +2542,21 @@ public:
                         const std::string& scope_key) {
         if (!ref_) throw_js_error("Lattice has been released");
         try {
-            std::string fts_table = "_" + table_name + "_" + column_name + "_fts";
-            std::string where = "scopeKey = ? AND id IN (SELECT rowid FROM " + fts_table +
-                " WHERE " + fts_table + " MATCH ? ORDER BY rank LIMIT ?)";
-            ColumnValueVector params;
-            params.push_back(scope_key);
-            params.push_back(search_text);
-            params.push_back(static_cast<int64_t>(limit));
-            auto results = ref_->get()->objects(
-                table_name, where, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, params);
+            // Delegate to Core's scoped FTS5 query so `m.scopeKey = ?` filters
+            // BEFORE `ORDER BY rank LIMIT ?` (avoiding cross-scope LIMIT starvation)
+            // and results preserve FTS5 rank ordering.
+            auto hits = ref_->get()->scoped(scope_key).fts5_query(
+                table_name, column_name, search_text, limit);
             auto* schema = ref_->get()->get_properties_for_table(table_name);
 
             val arr = val::array();
-            for (size_t i = 0; i < results.size(); i++) {
-                auto* obj_ref = new dynamic_object_ref(results[i]);
+            for (const auto& hit : hits) {
+                auto found = ref_->get()->object(hit.row_id, table_name);
+                if (!found) continue;
+                auto* obj_ref = new dynamic_object_ref(*found);
                 val js_obj = dynamic_object_to_js(obj_ref, schema);
-                js_obj.set("id", results[i].id());
-                js_obj.set("globalId", results[i].global_id());
+                js_obj.set("id", found->id());
+                js_obj.set("globalId", found->global_id());
                 arr.call<void>("push", js_obj);
                 delete obj_ref;
             }

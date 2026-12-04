@@ -361,16 +361,92 @@ await runTest('50-room visits with 8-room LRU eviction keeps SQLite file compact
     const bytes = mod.FS.readFile(storePath).length;
     assert.ok(bytes > 0 && bytes < 8 * 1024 * 1024, `Expected compact DB < 8 MiB, got ${bytes} bytes`);
 
+    // Verify zero leaked native owners/databases/handles
     db.releaseStorage();
     db.delete();
     return { snapshotBytes: bytes };
 });
 
-// Verify zero leaked native owners/databases
+// 6. Regression (#88): ScopedLattice bulk addObjectInScope persists properties & manages handles;
+//    addInScope/addBulkInScope exception paths release handles cleanly (RAII);
+//    ftsQueryInScope filters scopeKey BEFORE LIMIT (no cross-scope LIMIT starvation).
+await runTest('Scoped addAll manages instances, RAII guards exceptions, and FTS5 avoids cross-scope LIMIT starvation', async () => {
+    const db = mod.Lattice.openV2('/syncv2/regressions-88.sqlite', schema, { localHistory: 'none' });
+
+    // (a) Transactional addObjectInScope (used by ScopedLattice.addAll) persists properties
+    //     and transitions every DynamicObject into managed state (id > 0, non-empty globalId).
+    const props = schema[0].properties;
+    const d1 = mod.createDynamicObject('Message', props);
+    const d2 = mod.createDynamicObject('Message', props);
+    d1.setString('slug', 'bulk-1');
+    d1.setString('body', 'first bulk payload');
+    d1.setInt('seq', 101);
+    d2.setString('slug', 'bulk-2');
+    d2.setString('body', 'second bulk payload');
+    d2.setInt('seq', 102);
+
+    db.beginWrite();
+    const m1 = db.addObjectInScope('Message', d1, 'room:bulk');
+    const m2 = db.addObjectInScope('Message', d2, 'room:bulk');
+    db.commitWrite();
+
+    assert.ok(BigInt(d1.getInt('id')) > 0n, 'd1 must become managed with id > 0');
+    assert.ok(d1.getString('globalId').length > 0, 'd1 must have non-empty globalId');
+    assert.ok(BigInt(d2.getInt('id')) > 0n, 'd2 must become managed with id > 0');
+    assert.ok(d2.getString('globalId').length > 0, 'd2 must have non-empty globalId');
+
+    const stored = db.objectsInScope('Message', 'room:bulk', null, 'seq ASC', null, null, null, null);
+    assert.equal(stored.length, 2);
+    assert.equal(stored[0].slug, 'bulk-1');
+    assert.equal(stored[0].body, 'first bulk payload');
+    assert.equal(stored[1].slug, 'bulk-2');
+    assert.equal(stored[1].body, 'second bulk payload');
+
+    m1.delete();
+    m2.delete();
+    d1.delete();
+    d2.delete();
+
+    // (b) addInScope / addBulkInScope exception paths (duplicate @Unique slug) must NOT leak handles
+    //     and addBulkInScope must roll back the entire batch atomically.
+    const handlesBefore = Number(mod._lifecycleDiagnostics().retainedHandles);
+    assert.throws(() => {
+        db.addInScope('Message', { slug: 'bulk-1', body: 'dup-single', seq: 999 }, 'room:bulk');
+    });
+    assert.throws(() => {
+        db.addBulkInScope('Message', [
+            { slug: 'bulk-new-should-rollback', body: 'transient', seq: 200 },
+            { slug: 'bulk-1', body: 'dup-in-bulk', seq: 201 },
+        ], 'room:bulk');
+    });
+    assert.equal(Number(db.countInScope('Message', 'room:bulk', null, null, null)), 2, 'addBulkInScope must roll back on error');
+    const handlesAfter = Number(mod._lifecycleDiagnostics().retainedHandles);
+    assert.equal(handlesAfter, handlesBefore, `Leaked dynamic_object_ref handles on exception: ${handlesBefore} -> ${handlesAfter}`);
+
+    // (c) Cross-scope FTS5 LIMIT starvation: 10 matching rows in room:noise + 1 in room:target
+    //     with limit=3 must still return the 1 target-scope hit!
+    db.beginWrite();
+    for (let i = 0; i < 10; i++) {
+        db.addInScope('Message', { slug: `noise-${i}`, body: `needle noise message ${i}`, seq: i }, 'room:noise');
+    }
+    db.addInScope('Message', { slug: 'target-1', body: 'needle target message', seq: 99 }, 'room:target');
+    db.commitWrite();
+
+    const hits = db.ftsQueryInScope('Message', 'body', 'needle', 3, 'room:target');
+    assert.equal(hits.length, 1, 'ftsQueryInScope must filter scopeKey BEFORE LIMIT');
+    assert.equal(hits[0].slug, 'target-1');
+    assert.equal(hits[0].body, 'needle target message');
+
+    db.releaseStorage();
+    db.delete();
+});
+
+// Verify zero leaked native owners/databases/handles
 await turns(8);
 const finalDiag = mod._lifecycleDiagnostics();
 assert.equal(Number(finalDiag.nativeOwners), 0, `Leaked nativeOwners: ${finalDiag.nativeOwners}`);
 assert.equal(Number(finalDiag.nativeDatabases), 0, `Leaked nativeDatabases: ${finalDiag.nativeDatabases}`);
 assert.equal(Number(finalDiag.schedulers), 0, `Leaked schedulers: ${finalDiag.schedulers}`);
+assert.equal(Number(finalDiag.retainedHandles), 0, `Leaked retainedHandles: ${finalDiag.retainedHandles}`);
 
 console.log(JSON.stringify({ passed: true, tests: results.length, results, finalDiag }, null, 2));

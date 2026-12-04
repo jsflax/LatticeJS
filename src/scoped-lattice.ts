@@ -73,25 +73,40 @@ export class ScopedLattice {
         if (instances.length === 0) return [];
         this.parent._assertOpen();
         this.parent._touchScope(this.scopeKey);
-        const modelClass = instances[0].constructor as ModelConstructor;
-        if (!isModel(modelClass)) {
-            throw new Error(`${modelClass.name} is not a @model`);
-        }
-        const tableName = getTableName(modelClass);
         const db = this.parent._wasmDb;
-        if (typeof db.addBulkInScope !== 'function') {
-            throw new Error('Scoped bulk writes require a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
+        if (typeof db.addObjectInScope !== 'function') {
+            throw new Error('Scoped writes require a LatticeJS 2.0 (LatticeCore 4.0) WASM build.');
         }
-        const jsArray: Record<string, any>[] = [];
+        const entries: Array<{ instance: T; tableName: string; dynObj: any }> = [];
         for (const instance of instances) {
+            const modelClass = instance.constructor as ModelConstructor;
+            if (!isModel(modelClass)) {
+                throw new Error(`${modelClass.name} is not a @model`);
+            }
             const dynObj = (instance as any)[DYNAMIC_OBJECT];
             if (!dynObj || !dynObj.isValid()) {
                 throw new Error(`${modelClass.name} has no C++ backing`);
             }
-            jsArray.push(dynObj);
+            entries.push({ instance, tableName: getTableName(modelClass), dynObj });
         }
-        db.addBulkInScope(tableName, jsArray, this.scopeKey);
-        for (const instance of instances) {
+        const useTransaction = typeof db.beginWrite === 'function' && typeof db.commitWrite === 'function';
+        if (useTransaction) {
+            db.beginWrite();
+        }
+        try {
+            for (const { tableName, dynObj } of entries) {
+                db.addObjectInScope(tableName, dynObj, this.scopeKey);
+            }
+            if (useTransaction) {
+                db.commitWrite();
+            }
+        } catch (err) {
+            if (useTransaction && typeof db.rollbackWrite === 'function') {
+                try { db.rollbackWrite(); } catch { /* ignore rollback errors */ }
+            }
+            throw err;
+        }
+        for (const { instance } of entries) {
             (instance as any)[LATTICE_REF] = this.parent;
         }
         return instances;
