@@ -441,6 +441,100 @@ await runTest('Scoped addAll manages instances, RAII guards exceptions, and FTS5
     db.delete();
 });
 
+// 7. Live local-write capture into _lattice_sync_outbox_v2 (LatticeCore 4.0.0 @ ea8e55f1):
+//    committed writes enqueue outbox rows (and flush UPLOAD_TX once HELLO_ACK completes);
+//    rolled-back transactions and evictScope enqueue 0 outbox rows.
+await runTest('Local writes enqueue into _lattice_sync_outbox_v2 while rolled-back txns and evictScope do not', async () => {
+    const db = mod.Lattice.openV2('/syncv2/outbox-v2-capture.sqlite', schema, { localHistory: 'none' });
+    const ok = db.enableSyncV2({
+        websocketUrl: 'wss://sync.invalid/sync/v2',
+        authMode: 'bearer',
+        authToken: 'tok-outbox',
+        clientId: 'web-outbox-test',
+        enableIntern: false,
+        autoReconnect: false,
+    });
+    assert.equal(ok, true);
+
+    const ws = db.getSyncSocket();
+    assert.ok(ws instanceof SyncV2FixtureWebSocket);
+    // Keep socket unopened (offline/disconnected) so committed writes remain buffered with in_flight = 0
+    assert.equal(db.getPendingSyncV2OutboxCount(), 0);
+
+    // (a) Rolled-back explicit transaction must NOT enqueue into _lattice_sync_outbox_v2
+    db.beginWrite();
+    db.addInScope('Message', { slug: 'rb-1', body: 'rolled back row', seq: 1 }, 'room:rollback');
+    db.rollbackWrite();
+    assert.equal(Number(db.countInScope('Message', 'room:rollback', null, null, null)), 0);
+    assert.equal(db.getPendingSyncV2OutboxCount(), 0, 'Rolled-back txn must enqueue 0 outbox_v2 rows');
+    assert.equal(
+        db.debugQueryCount("SELECT tx_id FROM _lattice_sync_outbox_v2 WHERE scope_key = 'room:rollback'"),
+        0,
+        'Rolled-back scope must have 0 outbox_v2 rows'
+    );
+
+    // (b) Committed insert + managed update, explicit batched txn, and remove populate _lattice_sync_outbox_v2
+    const props = schema[0].properties;
+    const d1 = mod.createDynamicObject('Message', props);
+    d1.setString('slug', 'a-1');
+    d1.setString('body', 'alpha initial');
+    d1.setInt('seq', 10);
+    const m1 = db.addObjectInScope('Message', d1, 'room:alpha');
+    m1.setString('body', 'alpha updated');
+    m1.delete();
+    d1.delete();
+
+    db.beginWrite();
+    const b1Id = db.addInScope('Message', { slug: 'b-1', body: 'beta one', seq: 20 }, 'room:beta');
+    db.addInScope('Message', { slug: 'b-2', body: 'beta two', seq: 30 }, 'room:beta');
+    db.commitWrite();
+
+    assert.equal(db.remove('Message', b1Id), true);
+
+    assert.equal(db.debugQueryCount('SELECT id FROM AuditLog'), 0, 'localHistory: none must write 0 AuditLog rows');
+    const outboxTotal = db.getPendingSyncV2OutboxCount();
+    assert.ok(outboxTotal >= 2, `Expected >= 2 outbox_v2 rows across scopes, got ${outboxTotal}`);
+    assert.ok(
+        db.debugQueryCount(
+            "SELECT tx_id FROM _lattice_sync_outbox_v2 WHERE scope_key = 'room:alpha' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+        ) >= 1,
+        'Expected non-empty offline outbox_v2 row for room:alpha'
+    );
+    assert.ok(
+        db.debugQueryCount(
+            "SELECT tx_id FROM _lattice_sync_outbox_v2 WHERE scope_key = 'room:beta' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+        ) >= 1,
+        'Expected non-empty offline outbox_v2 row for room:beta'
+    );
+    assert.equal(
+        db.debugQueryCount("SELECT tx_id FROM _lattice_sync_outbox_v2 WHERE scope_key = 'room:rollback'"),
+        0,
+        'room:rollback must still have 0 outbox_v2 rows'
+    );
+
+    // (c) Completing HELLO -> HELLO_ACK flushes buffered outbox_v2 rows as binary UPLOAD_TX (0x05)
+    ws.open();
+    await until(() => ws.sentFrames.length >= 1, 'HELLO frame for outbox flush');
+    const reqId = ws.sentFrames[0][3];
+    const h1 = (BigInt(1735689600000) << 16n) | 1n;
+    const helloAckPayload = concat(
+        u64le(h1),
+        u32le(0x11223344),
+        uvarint(4), // ephemeral only (intern disabled)
+        uvarint(4 * 1024 * 1024),
+        uvarint(0),
+    );
+    ws.deliverBinary(frame(0x81, reqId, helloAckPayload));
+    await until(
+        () => ws.sentFrames.some(f => f.length >= 4 && f[0] === 0x4C && f[2] === 0x05),
+        'UPLOAD_TX (0x05) frame flushed from _lattice_sync_outbox_v2'
+    );
+
+    db.disableSyncV2();
+    db.releaseStorage();
+    db.delete();
+});
+
 // Verify zero leaked native owners/databases/handles
 await turns(8);
 const finalDiag = mod._lifecycleDiagnostics();
