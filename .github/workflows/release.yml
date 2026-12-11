@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          timeout --signal=KILL 120s node test/wasm-lifecycle.mjs
+          timeout --signal=KILL 120s node test/wasm-lifecycle.mjs --output "$RUNNER_TEMP/native-runtime.json"
           if [ -f test/wasm-sync-v2.mjs ]; then
             timeout --signal=KILL 120s node test/wasm-sync-v2.mjs
           fi
