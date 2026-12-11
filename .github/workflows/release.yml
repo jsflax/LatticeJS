@@ -1,0 +1,250 @@
+# Build pinned ARM64 Emscripten WASM + TypeScript distribution from the exact
+# tagged source commit + LatticeCore submodule, run native WASM and TS test
+# suites, and publish verified release blobs + SHA256SUMS to the GitHub Release.
+name: Release Blobs
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing vX.Y.Z tag to build and attach release blobs to (e.g. v2.0.6)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-blobs-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected vX.Y.Z)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG version=$VERSION"
+
+      - name: Checkout exact tagged source and pinned LatticeCore submodule
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Verify clean tagged checkout and build pinned ARM64 WASM
+        env:
+          TZ: America/New_York
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test -z "$(git -C LatticeCore status --porcelain --untracked-files=all)"
+          OUT="$RUNNER_TEMP/wasm-out"
+          rm -rf "$OUT"
+          python3 wasm/build-pinned.py "$OUT"
+          mkdir -p wasm/build
+          cp "$OUT/build/lattice.js" wasm/build/lattice.js
+          cp "$OUT/build/lattice.wasm" wasm/build/lattice.wasm
+          cp "$OUT/BUILD_INFO.json" wasm/build/BUILD_INFO.json
+
+          wasm_size=$(stat -c%s wasm/build/lattice.wasm)
+          js_size=$(stat -c%s wasm/build/lattice.js)
+          echo "lattice.wasm: ${wasm_size} bytes, lattice.js: ${js_size} bytes"
+          test "$wasm_size" -ge 1000000 || { echo "lattice.wasm suspiciously small"; exit 1; }
+          test "$wasm_size" -le 20000000 || { echo "lattice.wasm suspiciously large"; exit 1; }
+          test "$js_size" -ge 50000 || { echo "lattice.js suspiciously small"; exit 1; }
+          cat wasm/build/BUILD_INFO.json
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and verify native WASM + TypeScript suites
+        run: |
+          set -euo pipefail
+          npm ci
+          timeout --signal=KILL 120s node test/wasm-lifecycle.mjs
+          if [ -f test/wasm-sync-v2.mjs ]; then
+            timeout --signal=KILL 120s node test/wasm-sync-v2.mjs
+          fi
+          npx vitest run --poolOptions.threads.singleThread
+          npm run build:ts
+
+      - name: Pack npm release tarball and emit provenance + SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export STAGE="$RUNNER_TEMP/pack-stage"
+          export ASSETS="$RUNNER_TEMP/release-assets"
+          rm -rf "$STAGE" "$ASSETS"
+          mkdir -p "$STAGE/wasm/build" "$ASSETS"
+
+          cp package.json "$STAGE/package.json"
+          cp README.md "$STAGE/README.md"
+          if [ -f CHANGELOG.md ]; then cp CHANGELOG.md "$STAGE/CHANGELOG.md"; fi
+          if [ -f LICENSE ]; then cp LICENSE "$STAGE/LICENSE"; fi
+          cp -a dist "$STAGE/dist"
+          cp wasm/build/lattice.js "$STAGE/wasm/build/lattice.js"
+          cp wasm/build/lattice.wasm "$STAGE/wasm/build/lattice.wasm"
+          cp wasm/build/BUILD_INFO.json "$STAGE/wasm/build/BUILD_INFO.json"
+
+          # Ensure staged package.json carries the exact release version and ships BUILD_INFO.json
+          # without altering dist/ or wasm/build/ bytes.
+          node -e '
+            const fs = require("node:fs");
+            const p = process.env.STAGE + "/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.env.VERSION;
+            const files = Array.isArray(pkg.files) ? pkg.files.slice() : ["dist", "wasm/build/*.js", "wasm/build/*.wasm"];
+            if (!files.includes("wasm/build/BUILD_INFO.json")) {
+              files.push("wasm/build/BUILD_INFO.json");
+            }
+            pkg.files = files;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+          PACK_FILE="$(cd "$STAGE" && npm pack --silent)"
+          TARBALL_NAME="jsflax-lattice-${VERSION}.tgz"
+          cp "$STAGE/$PACK_FILE" "$ASSETS/$TARBALL_NAME"
+          cp wasm/build/lattice.js "$ASSETS/lattice.js"
+          cp wasm/build/lattice.wasm "$ASSETS/lattice.wasm"
+          cp wasm/build/BUILD_INFO.json "$ASSETS/BUILD_INFO.json"
+
+          # Verify expected built outputs are present inside the tarball.
+          tar -tzf "$ASSETS/$TARBALL_NAME" > "$RUNNER_TEMP/tar-contents.txt"
+          for req in \
+            package/package.json \
+            package/dist/index.js \
+            package/dist/index.d.ts \
+            package/wasm/build/lattice.js \
+            package/wasm/build/lattice.wasm \
+            package/wasm/build/BUILD_INFO.json; do
+            grep -qx "$req" "$RUNNER_TEMP/tar-contents.txt" || { echo "::error::Missing $req in $TARBALL_NAME"; exit 1; }
+          done
+
+          # Generate release-provenance.json with treeDigest matching verify-lattice-build.mjs.
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const sha256 = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+            const sha512 = bytes => crypto.createHash("sha512").update(bytes).digest("base64");
+            function treeDigest(directory) {
+              const files = [];
+              function walk(at) {
+                for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+                  const p = path.join(at, entry.name);
+                  if (entry.isDirectory()) walk(p);
+                  else if (entry.isFile()) files.push(p);
+                  else throw new Error("dist tree must contain regular files only");
+                }
+              }
+              walk(directory);
+              return sha256(
+                files
+                  .map(p => path.relative(directory, p).replaceAll("\\", "/"))
+                  .sort()
+                  .map(rel => `${rel}\0${sha256(fs.readFileSync(path.join(directory, rel)))}\n`)
+                  .join("")
+              );
+            }
+
+            const buildInfo = JSON.parse(fs.readFileSync("wasm/build/BUILD_INFO.json", "utf8"));
+            const tgzName = `jsflax-lattice-${process.env.VERSION}.tgz`;
+            const tgzBytes = fs.readFileSync(path.join(process.env.ASSETS, tgzName));
+            const provenance = {
+              ...buildInfo,
+              package: "@jsflax/lattice",
+              packageVersion: process.env.VERSION,
+              releaseTag: process.env.TAG,
+              typescriptDistSHA256: treeDigest("dist"),
+              archive: {
+                name: tgzName,
+                bytes: tgzBytes.length,
+                sha256: sha256(tgzBytes),
+                integrity: `sha512-${sha512(tgzBytes)}`,
+              },
+              workflowRun: process.env.RUN_URL,
+            };
+            fs.writeFileSync(
+              path.join(process.env.ASSETS, "release-provenance.json"),
+              JSON.stringify(provenance, null, 2) + "\n"
+            );
+          '
+
+          (
+            cd "$ASSETS"
+            sha256sum "$TARBALL_NAME" lattice.js lattice.wasm BUILD_INFO.json release-provenance.json > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish blobs to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export ASSETS="$RUNNER_TEMP/release-assets"
+          TARBALL="jsflax-lattice-${VERSION}.tgz"
+          FILES=(
+            "$ASSETS/$TARBALL"
+            "$ASSETS/lattice.js"
+            "$ASSETS/lattice.wasm"
+            "$ASSETS/BUILD_INFO.json"
+            "$ASSETS/release-provenance.json"
+            "$ASSETS/SHA256SUMS"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Uploading release blobs to existing release $TAG..."
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            CORE_COMMIT="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.ASSETS + "/BUILD_INFO.json","utf8")).latticeCoreCommit')"
+            printf '%s\n' \
+              "Prebuilt ARM64 Emscripten 5.0.6 WASM + TypeScript package for **@jsflax/lattice ${VERSION}** (built against LatticeCore \`${CORE_COMMIT:0:8}\`)." \
+              "" \
+              "### Install" \
+              "\`\`\`sh" \
+              "npm install --save-exact https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${TARBALL} reflect-metadata" \
+              "\`\`\`" \
+              "" \
+              "### Attached Assets" \
+              "- \`${TARBALL}\` — installable npm package containing \`dist/\`, \`wasm/build/lattice.js\`, \`wasm/build/lattice.wasm\`, and \`wasm/build/BUILD_INFO.json\`" \
+              "- \`lattice.js\` & \`lattice.wasm\` — standalone pinned Emscripten 5.0.6 WASM artifacts" \
+              "- \`BUILD_INFO.json\` & \`release-provenance.json\` — deterministic build provenance receipts" \
+              "- \`SHA256SUMS\` — SHA-256 digests for every attached asset" \
+              "" \
+              "Built and verified in [GitHub Actions](${RUN_URL})." \
+              > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "LatticeJS $TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+          gh release view "$TAG" --json tagName,assets --jq '{tag: .tagName, assets: [.assets[] | {name, size}]}'

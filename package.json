@@ -1,6 +1,6 @@
 {
   "name": "@jsflax/lattice",
-  "version": "2.0.0",
+  "version": "2.0.6",
   "description": "Lattice ORM for JavaScript/TypeScript with WebAssembly",
   "type": "module",
   "main": "dist/index.js",
@@ -44,7 +44,8 @@
   "files": [
     "dist",
     "wasm/build/*.js",
-    "wasm/build/*.wasm"
+    "wasm/build/*.wasm",
+    "wasm/build/BUILD_INFO.json"
   ],
   "keywords": [
     "orm",
