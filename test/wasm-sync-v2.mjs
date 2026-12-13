@@ -535,6 +535,154 @@ await runTest('Local writes enqueue into _lattice_sync_outbox_v2 while rolled-ba
     db.delete();
 });
 
+// 8. Partial web observer schema: BOOTSTRAP_END and STREAM_TX gracefully skip
+//    unregistered server models, link tables, @Union tables, and unknown columns
+//    without rolling back registered rows or emitting wire errors (LatticeCore 4.0.8).
+await runTest('Partial observer schema skips unknown server tables, links, unions, and columns during BOOTSTRAP and STREAM_TX', async () => {
+    const toolEventSchema = [{
+        tableName: 'ToolEvent',
+        properties: [
+            { name: 'name', type: 'string', nullable: false },
+            { name: 'status', type: 'string', nullable: false },
+        ],
+    }];
+
+    const db = mod.Lattice.openV2('/syncv2/partial-observer.sqlite', toolEventSchema, { localHistory: 'none' });
+    const errors = [];
+    const observed = [];
+    db.syncV2SetOnError(err => errors.push(err));
+    const obsTok = db.observeTableInScope('room:copilot-7', 'ToolEvent', ch => observed.push(ch));
+
+    const ok = db.enableSyncV2({
+        websocketUrl: 'wss://sync.invalid/embed/sync/v2',
+        authMode: 'bearer',
+        authToken: 'observer-token-1',
+        clientId: 'web-partial-observer',
+        enableIntern: true,
+        autoReconnect: false,
+    });
+    assert.equal(ok, true);
+
+    const ws = db.getSyncSocket();
+    assert.ok(ws instanceof SyncV2FixtureWebSocket);
+    ws.open();
+    await until(() => ws.sentFrames.length >= 1, 'HELLO binary frame (partial observer)');
+    const reqId = ws.sentFrames[0][3];
+
+    // Server HELLO_ACK advertises a full room schema including unregistered
+    // models, link tables, @Union tables, and extra server-only columns.
+    const h1 = (BigInt(1735689600000) << 16n) | 1n;
+    const helloAckPayload = concat(
+        u64le(h1),
+        u32le(0x55443322),
+        uvarint(6), // intern + ephemeral
+        uvarint(4 * 1024 * 1024),
+        uvarint(5), // 5 server tables
+        // 10: ToolEvent (registered locally, plus unknown col 99)
+        uvarint(10), encStr('ToolEvent'), Uint8Array.from([0]),
+        uvarint(3),
+        uvarint(101), encStr('name'),
+        uvarint(102), encStr('status'),
+        uvarint(199), encStr('serverOnlyExtra'),
+        // 20: UnregisteredModel
+        uvarint(20), encStr('UnregisteredModel'), Uint8Array.from([0]),
+        uvarint(1),
+        uvarint(1), encStr('secret'),
+        // 30: _ChatMessage_ToolEvent_tools (link_list = 2)
+        uvarint(30), encStr('_ChatMessage_ToolEvent_tools'), Uint8Array.from([2]),
+        uvarint(0),
+        // 31: _AgentAction_Agent_agent (link_to_one = 1)
+        uvarint(31), encStr('_AgentAction_Agent_agent'), Uint8Array.from([1]),
+        uvarint(0),
+        // 40: _RoutingSignal (union_table = 3)
+        uvarint(40), encStr('_RoutingSignal'), Uint8Array.from([3]),
+        uvarint(1),
+        uvarint(1), encStr('reason'),
+    );
+    ws.deliverBinary(frame(0x81, reqId, helloAckPayload));
+    await until(() => db.isSyncV2Connected() && db.syncV2State() === 'ready', 'Sync v2 ready (partial observer)');
+
+    assert.equal(db.syncV2Subscribe(['room:copilot-7']), true);
+
+    const teUuid = uuidHexToBytes('11111111-2222-3333-4444-555555555555');
+    const unkUuid = uuidHexToBytes('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    const linkUuid = uuidHexToBytes('99999999-8888-7777-6666-555555555555');
+    const unionUuid = uuidHexToBytes('77777777-6666-5555-4444-333333333333');
+    const actor = 0x11223344;
+
+    // BOOTSTRAP_BEGIN(seq=5) -> BOOTSTRAP_CHUNK(5 instrs: unknown model, set_link, link_list_insert, union_upsert, ToolEvent with unknown col) -> BOOTSTRAP_END(5)
+    ws.deliverBinary(frame(0x83, 0, concat(encStr('room:copilot-7'), u64le(5), u64le(h1), uvarint(5))));
+
+    const unkInsert = concat(
+        Uint8Array.from([0x10]), // insert_object
+        uvarint(20), unkUuid, u64le(h1 + 1n), u32le(actor),
+        uvarint(1),
+        uvarint(1), Uint8Array.from([0x03]), encStr('hidden'), u64le(h1 + 1n), u32le(actor),
+    );
+    const unkSetLink = concat(
+        Uint8Array.from([0x13]), // set_link
+        uvarint(31), unkUuid, Uint8Array.from([1]), teUuid, uvarint(0), u64le(h1 + 2n), u32le(actor),
+    );
+    const unkLinkListInsert = concat(
+        Uint8Array.from([0x14]), // link_list_insert
+        uvarint(30), linkUuid, unkUuid, teUuid, uvarint(0), encStr('a0'), u64le(h1 + 3n), u32le(actor),
+    );
+    const unkUnionUpsert = concat(
+        Uint8Array.from([0x17]), // union_upsert
+        uvarint(40), unionUuid, encStr('handoff'), u64le(h1 + 4n), u32le(actor),
+        uvarint(1),
+        uvarint(1), Uint8Array.from([0x03]), encStr('route'), u64le(h1 + 4n), u32le(actor),
+    );
+    const toolInsert = concat(
+        Uint8Array.from([0x10]), // insert_object
+        uvarint(10), teUuid, u64le(h1 + 5n), u32le(actor),
+        uvarint(3),
+        uvarint(101), Uint8Array.from([0x03]), encStr('read_settings'), u64le(h1 + 5n), u32le(actor),
+        uvarint(102), Uint8Array.from([0x03]), encStr('running'), u64le(h1 + 5n), u32le(actor),
+        uvarint(199), Uint8Array.from([0x03]), encStr('ignored-server-col'), u64le(h1 + 5n), u32le(actor),
+    );
+
+    ws.deliverBinary(frame(0x84, 0, concat(
+        encStr('room:copilot-7'), uvarint(0), uvarint(5),
+        unkInsert, unkSetLink, unkLinkListInsert, unkUnionUpsert, toolInsert,
+    )));
+    ws.deliverBinary(frame(0x85, 0, concat(encStr('room:copilot-7'), u64le(5))));
+
+    await until(() => Number(db.countInScope('ToolEvent', 'room:copilot-7', null, null, null)) === 1, 'bootstrapped ToolEvent');
+    assert.deepEqual(errors, [], `Unexpected Sync v2 errors on BOOTSTRAP: ${errors.join('; ')}`);
+    assert.equal(db.syncV2GetScopeStatus('room:copilot-7').watermarkSeq, 5);
+    let rows = db.objectsInScope('ToolEvent', 'room:copilot-7', null, null, null, null, null, null);
+    assert.equal(rows[0].name, 'read_settings');
+    assert.equal(rows[0].status, 'running');
+
+    // STREAM_TX(seq=6): unknown link + union + ToolEvent status update with unknown col
+    const toolUpdate = concat(
+        Uint8Array.from([0x11]), // update_columns
+        uvarint(10), teUuid,
+        uvarint(2),
+        uvarint(199), Uint8Array.from([0x03]), encStr('ignored-update'), u64le(h1 + 20n), u32le(actor),
+        uvarint(102), Uint8Array.from([0x03]), encStr('ok'), u64le(h1 + 20n), u32le(actor),
+    );
+    ws.deliverBinary(frame(0x86, 0, concat(
+        encStr('room:copilot-7'), u64le(6), u64le(h1 + 20n), u32le(actor),
+        uvarint(3),
+        unkLinkListInsert, unkUnionUpsert, toolUpdate,
+    )));
+
+    await until(() => {
+        const cur = db.objectsInScope('ToolEvent', 'room:copilot-7', null, null, null, null, null, null);
+        return cur.length === 1 && cur[0].status === 'ok';
+    }, 'streamed ToolEvent status=ok');
+    await until(() => observed.length >= 1, 'scoped ToolEvent observer fired');
+    assert.deepEqual(errors, [], `Unexpected Sync v2 errors on STREAM_TX: ${errors.join('; ')}`);
+    assert.equal(db.syncV2GetScopeStatus('room:copilot-7').watermarkSeq, 6);
+
+    db.removeScopedTableObserver(obsTok);
+    db.disableSyncV2();
+    db.releaseStorage();
+    db.delete();
+});
+
 // Verify zero leaked native owners/databases/handles
 await turns(8);
 const finalDiag = mod._lifecycleDiagnostics();
