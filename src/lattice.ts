@@ -408,7 +408,6 @@ export class Lattice {
                         schemaVersion, jsMigrationCallback
                     );
                 } else if (syncConfig?.websocketUrl) {
-                    console.log('[Lattice] Sync enabled:', syncConfig.websocketUrl);
                     return new wasmModule.Lattice(path, schemas, syncConfig.websocketUrl, syncConfig.authToken || '');
                 } else {
                     return new wasmModule.Lattice(path, schemas);

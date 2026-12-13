@@ -1,6 +1,6 @@
 {
   "name": "@jsflax/lattice",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "Lattice ORM for JavaScript/TypeScript with WebAssembly",
   "type": "module",
   "main": "dist/index.js",
